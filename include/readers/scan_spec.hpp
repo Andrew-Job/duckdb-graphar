@@ -46,6 +46,12 @@ inline virtual_column_map_t ScanVirtualColumns(ClientContext&, optional_ptr<Func
     return {{COLUMN_IDENTIFIER_EMPTY, TableColumn(Identifier(""), LogicalType::BOOLEAN)}};
 }
 
+// DuckDB decides which expressions can be converted to table filters. Keep
+// throwing or inconsistent expressions in its own filter operator.
+inline bool ScanPushdownExpression(ClientContext&, const LogicalGet&, Expression& expression) {
+    return !expression.IsVolatile() && !expression.CanThrow() && expression.IsConsistent();
+}
+
 struct NativeFilter {
     idx_t column;
     // Borrow external filters for the lifetime of this scan. Traversal terms
@@ -314,11 +320,8 @@ public:
         for (auto expr : expressions) {
             auto copy = expr->Copy();
             auto& function = copy->Cast<BoundFunctionExpression>();
-            // These are private planning copies of published membership
-            // predicates. Disable native scan-selectivity pausing here: a
-            // probe must measure the payload, not the executor's earlier
-            // decision to pass an unrelated dense batch. The planning cursor
-            // controls probe spacing; the original residual filter is intact.
+            // Disable selectivity pausing on private planning copies so probes
+            // measure membership. Original residual filters remain unchanged.
             if (function.Function().GetName() == PrefixRangeScalarFun::NAME) {
                 function.BindInfoMutable()->Cast<PrefixRangeFunctionData>().n_vectors_to_check = 0;
                 // Put cheap range-proof predicates first. Bloom statistics

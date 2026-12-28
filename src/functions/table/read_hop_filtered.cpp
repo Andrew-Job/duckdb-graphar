@@ -67,6 +67,13 @@ unique_ptr<FunctionData> ReadHopFiltered::BindGraphPath(ClientContext& context, 
     return FinishBind(context, input, std::move(bind_data), return_types, names);
 }
 
+unique_ptr<FunctionData> ReadHopFiltered::BindEdgePath(ClientContext& context, TableFunctionBindInput& input,
+                                                       vector<LogicalType>& return_types, vector<Identifier>& names) {
+    auto bind_data = make_uniq<ReadHopFilteredBindData>(context);
+    HopBase::SetBindDataByEdgePath(context, input, *bind_data);
+    return FinishBind(context, input, std::move(bind_data), return_types, names);
+}
+
 unique_ptr<FunctionData> ReadHopFiltered::BindEdgeCatalog(ClientContext& context, TableFunctionBindInput& input,
                                                           vector<LogicalType>& return_types,
                                                           vector<Identifier>& names) {
@@ -99,6 +106,7 @@ void ReadHopFiltered::SetTableFunctionParamsCommon(TableFunction& fun) {
     fun.init_global = InitWrapper;
     fun.init_local = InitLocal;
     graphar_scan::HopScanGlobal::SetCommonParameters(fun);
+    fun.cardinality = HopBase::Cardinality;
     fun.GetSignature().AddKeywordOnly("edge_filter", LogicalType::VARCHAR, Value());
 }
 
@@ -108,6 +116,11 @@ TableFunctionSet ReadHopFiltered::GetFunctions() {
     TableFunction read_hop_graph_path("", {}, Execute, BindGraphPath);
     SetGraphPathTableFunctionParams(read_hop_graph_path);
     read_hop_filtered.AddFunction(read_hop_graph_path);
+
+    TableFunction read_hop_edge_path("", {}, Execute, BindEdgePath);
+    HopBase::SetEdgePathFunctionParams(read_hop_edge_path);
+    SetTableFunctionParamsCommon(read_hop_edge_path);
+    read_hop_filtered.AddFunction(read_hop_edge_path);
 
     TableFunction read_hop_edge_catalog("", {}, Execute, BindEdgeCatalog);
     SetEdgeCatalogTableFunctionParams(read_hop_edge_catalog);

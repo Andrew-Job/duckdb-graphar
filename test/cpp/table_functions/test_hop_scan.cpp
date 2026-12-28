@@ -1,5 +1,6 @@
 #include "basic_graphar_fixture.hpp"
 #include "functions/table/read_edges.hpp"
+#include "functions/table/two_hop.hpp"
 #include "readers/adjacency_scan.hpp"
 #include "readers/edge_table_scan.hpp"
 #include "readers/native_parquet_scan.hpp"
@@ -118,6 +119,22 @@ TEMPLATE_TEST_CASE_METHOD(BasicGrapharFixture, "Chunk-oriented hop scan preserve
         }
         REQUIRE(result->template Collection<>().GetValue(0, 0).template GetValue<int64_t>() == 0);
     };
+    // Hop does not promise insertion order; CTAS and COPY must retain the
+    // same multiset even with the default order-preserving session setting.
+    this->conn.Query("SET threads=4")->ThrowIfError();
+    this->conn.Query("SET preserve_insertion_order=true")->ThrowIfError();
+    (void)ExtensionHelper::LoadExtension(this->db, "parquet");
+    this->conn
+        .Query("CREATE TEMP TABLE hop_ctas AS SELECT _graphArSrcIndex AS src,_graphArDstIndex AS dst FROM two_hop" +
+               arguments)
+        ->ThrowIfError();
+    check("SELECT * FROM hop_ctas", "src,dst", "true");
+    const auto copy_path = folder + "/hop_output.parquet";
+    this->conn
+        .Query("COPY (SELECT _graphArSrcIndex AS src,_graphArDstIndex AS dst,weight FROM read_hop" + arguments +
+               ") TO '" + copy_path + "' (FORMAT PARQUET)")
+        ->ThrowIfError();
+    check("SELECT * FROM read_parquet('" + copy_path + "')", "src,dst,weight", "true");
     setup = this->conn.Query("SET GLOBAL preserve_insertion_order=false");
     REQUIRE_FALSE(setup->HasError());
     for (const auto* mode : {"auto", "arrow"}) {
@@ -333,7 +350,8 @@ TEMPLATE_TEST_CASE_METHOD(BasicGrapharFixture, "Hop scan phase barrier and early
     }
     EdgesSchema schema("Person", "knows", "Person", 4, true, {{"weight", "int64", false, false}}, edges, 8);
     const auto folder =
-        this->CreateTestGraph("hop_barrier", {{"Person", 2, {{"id", "int64", false, true}}, vertices}}, {schema});
+        this->CreateTestGraph("hop_barrier", {{"Person", 2, {{"id", "int64", false, true}}, vertices}}, {schema},
+                              {{"graphar_duck.edge_counts.v1", "[\n[\"Person\",\"knows\",\"Person\",27]\n]"}});
     const auto path = folder + "/hop_barrier.graph.yaml";
     (void)ExtensionHelper::LoadExtension(this->db, "duckdb_graphar");
     auto setup = this->conn.Query("SET threads=4");
@@ -343,6 +361,68 @@ TEMPLATE_TEST_CASE_METHOD(BasicGrapharFixture, "Hop scan phase barrier and early
         this->conn.Query("SET debug_physical_table_scan_execution_strategy='TASK_EXECUTOR'")->ThrowIfError();
     }
     const std::string args = "('" + path + "', src='Person', type='knows', dst='Person', vid=0)";
+    this->conn.context->RunFunctionInTransaction([&] {
+        auto& context = *this->conn.context;
+        TableFunction definition("", {}, TwoHop::Execute, TwoHop::BindGraphPath);
+        TwoHop::SetGraphPathTableFunctionParams(definition);
+        REQUIRE(definition.order_preservation_type == OrderPreservationType::NO_ORDER);
+        BoundTableFunction function(definition);
+        auto bind = [&](vector<Value> roots, bool masked = false) {
+            vector<Value> inputs{Value(path)};
+            named_argument_map_t named;
+            named.insert("src", Value("Person"));
+            named.insert("type", Value("knows"));
+            named.insert("dst", Value("Person"));
+            named.insert("vids", Value::LIST(LogicalType::BIGINT, std::move(roots)));
+            if (masked)
+                named.insert("excluded_vids", Value::LIST(LogicalType::BIGINT, vector<Value>{Value::BIGINT(0)}));
+            vector<LogicalType> input_types, return_types;
+            vector<Identifier> input_names, names;
+            TableFunctionRef ref;
+            TableFunctionBindInput input(inputs, named, input_types, input_names, nullptr, nullptr, function, ref);
+            return TwoHop::BindGraphPath(context, input, return_types, names);
+        };
+        unique_ptr<FunctionData> empty = bind({});
+        auto zero = definition.cardinality(context, empty.get());
+        REQUIRE(zero->has_max_cardinality);
+        REQUIRE(zero->estimated_cardinality == 0);
+        REQUIRE(zero->max_cardinality == 0);
+        REQUIRE_FALSE(empty->Cast<TwoHopBindData>().GetCounts().KnownVertexCount());
+        unique_ptr<FunctionData> masked = bind({Value::BIGINT(0)}, true);
+        (void)definition.cardinality(context, masked.get());
+        REQUIRE_FALSE(masked->Cast<TwoHopBindData>().GetCounts().KnownVertexCount());
+        unique_ptr<FunctionData> all_masked = bind({Value::BIGINT(0), Value::BIGINT(0)}, true);
+        (void)definition.cardinality(context, all_masked.get());
+        REQUIRE_FALSE(all_masked->Cast<TwoHopBindData>().GetCounts().KnownVertexCount());
+        for (const auto& roots :
+             {vector<Value>{Value::BIGINT(0), Value::BIGINT(1)}, vector<Value>{Value::BIGINT(1), Value::BIGINT(0)}}) {
+            unique_ptr<FunctionData> partial = bind(roots, true);
+            auto partial_estimate = definition.cardinality(context, partial.get());
+            REQUIRE(partial_estimate->estimated_cardinality == 27);
+            auto& partial_counts = partial->Cast<TwoHopBindData>().GetCounts();
+            REQUIRE(partial_counts.KnownVertexCount() == 8);
+            REQUIRE_FALSE(partial_counts.KnownTotal(true));
+        }
+        unique_ptr<FunctionData> data = bind({Value::BIGINT(0)});
+        auto& counts = data->Cast<TwoHopBindData>().GetCounts();
+        REQUIRE_FALSE(counts.KnownVertexCount());
+        REQUIRE(counts.KnownTotal() == 27);
+        REQUIRE_FALSE(counts.KnownTotal(true));
+        auto estimated = definition.cardinality(context, data.get());
+        REQUIRE(estimated->has_estimated_cardinality);
+        REQUIRE(estimated->estimated_cardinality == 14);
+        REQUIRE_FALSE(estimated->has_max_cardinality);
+        REQUIRE(counts.KnownVertexCount() == 8);
+        REQUIRE_FALSE(counts.KnownTotal(true));
+        GraphArCounts::Reader reader(context, counts);
+        const auto adjacency = graphar::AdjListType::ordered_by_source;
+        REQUIRE(reader.VertexCount(adjacency) == 8);
+        for (int64_t chunk = 0; chunk < 4; ++chunk) (void)reader.EdgeCount(adjacency, chunk);
+        auto bounded = definition.cardinality(context, data.get());
+        REQUIRE(bounded->has_max_cardinality);
+        REQUIRE(bounded->max_cardinality == 27);
+        REQUIRE(bounded->estimated_cardinality == 14);
+    });
     auto count = [&](const std::string& sql, int64_t expected) {
         auto result = this->conn.Query(sql);
         INFO(sql);
@@ -938,6 +1018,59 @@ TEST_CASE_METHOD(BasicGrapharFixture<FileTypeParquet>,
         REQUIRE(filtered.second <= 1);
     }
     query("RESET enable_profiling");
+    query("SET threads=1");
+    check("SELECT weight,label FROM " + edge_table + " ORDER BY weight NULLS LAST,label LIMIT 10",
+          "SELECT weight,label FROM pruning_reference ORDER BY weight NULLS LAST,label LIMIT 10");
+    // The logical BIGINT column is stored as INTEGER: its bounds cannot prove row-group rejection.
+    check("SELECT narrow_value,label FROM " + edge_table + " ORDER BY narrow_value DESC,label LIMIT 10",
+          "SELECT narrow_value,label FROM pruning_reference ORDER BY narrow_value DESC,label LIMIT 10");
+    // Tighten an optional bound after consuming the first selected row group
+    // of the same physical file. Its middle group is then impossible, while
+    // the suffix must survive with correctly aligned topology and properties.
+    conn.context->RunFunctionInTransaction([&] {
+        auto& context = *conn.context;
+        ReadBindData bind(context);
+        ReadEdges::SetBindData(graph.value(), edge, bind);
+        TableFilterSet filters;
+        filters.PushFilter(ProjectionIndex(0), ExpressionFilter::CreateComparisonFilter(
+                                                   ExpressionType::COMPARE_GREATERTHANOREQUALTO, Value::BIGINT(1)));
+        auto bound = make_shared_ptr<DynamicFilterData>(ExpressionType::COMPARE_LESSTHAN, Value::BIGINT(100));
+        bound->SetValue(Value::BIGINT(100));
+        filters.PushFilter(ProjectionIndex(1),
+                           make_uniq<ExpressionFilter>(CreateOptionalFilterExpression(
+                               CreateDynamicFilterExpression(bound, LogicalType::BIGINT), LogicalType::BIGINT)));
+        TableFunctionInitInput init(&bind, vector<column_t>{0, 2, 3}, {}, &filters);
+        auto function = ReadEdges::GetFunction();
+        auto global = function.init_global(context, init);
+        ThreadContext thread(context);
+        ExecutionContext execution(context, thread, nullptr);
+        auto local = function.init_local(execution, init, global.get());
+        TableFunctionInput input(&bind, local.get(), global.get());
+        DataChunk output;
+        output.Initialize(BufferAllocator::Get(context),
+                          {LogicalType::BIGINT, LogicalType::BIGINT, LogicalType::VARCHAR});
+        idx_t seen = 0;
+        bool aligned = true;
+        const auto label = std::string(512, 'x') + 'm';
+        while (true) {
+            output.Reset();
+            ReadEdges::ExecuteScan(context, input, output);
+            if (!output.size()) break;
+            for (idx_t row = 0; row < output.size(); ++row) {
+                aligned &= output.GetValue(0, row).GetValue<int64_t>() == (seen < rows_per_group ? 1 : 3) &&
+                           output.GetValue(1, row).GetValue<int64_t>() == 7 &&
+                           output.GetValue(2, row).ToString() == label;
+                ++seen;
+            }
+            if (seen == rows_per_group) bound->SetValue(Value::BIGINT(10));
+        }
+        REQUIRE(aligned);
+        REQUIRE(seen == 2 * rows_per_group);
+        OperatorMetrics metrics;
+        TableFunctionGetMetricsInput metrics_input(context, &bind, local.get(), global.get(), metrics);
+        function.get_metrics(metrics_input);
+        REQUIRE(metrics.rows_scanned == seen);
+    });
 }
 
 TEST_CASE_METHOD(BasicGrapharFixture<FileTypeParquet>, "Hop selective ranges preserve physical rows and metrics",
@@ -2018,6 +2151,10 @@ TEMPLATE_TEST_CASE_METHOD(BasicGrapharFixture, "Nullable physical properties pre
             INFO(mode);
             query(std::string("SET graphar_internal_reader_type='") + mode + "'");
             if (check_vertices) {
+                check("SELECT vid,weight FROM " + vertex_scan + " WHERE label LIKE '%amm%'",
+                      "SELECT vid,weight FROM nullable_vertices WHERE label LIKE '%amm%'");
+                check("SELECT src,dst,weight FROM " + edge_scan + " WHERE label LIKE '%amm%'",
+                      "SELECT src,dst,weight FROM nullable_edges WHERE label LIKE '%amm%'");
                 for (const auto* filter : {"true", "vid <> 2", "vid BETWEEN 1 AND 3", "weight IS NULL",
                                            "weight IS NOT NULL", "label='alpha'", "vid=0 OR weight IS NULL"}) {
                     check("SELECT * FROM " + vertex_scan + " WHERE " + filter,
@@ -2038,6 +2175,22 @@ TEMPLATE_TEST_CASE_METHOD(BasicGrapharFixture, "Nullable physical properties pre
                                   (incoming ? "in" : "out") + "'";
                 if (!edge->HasAdjacentListType(direction)) continue;
                 const std::string sql_axis = incoming ? "_graphArDstIndex" : "_graphArSrcIndex";
+                if (check_vertices && !incoming) {
+                    const std::string expected =
+                        "SELECT src,dst,label FROM nullable_edges WHERE src IN (0,1,2)"
+                        " AND label LIKE '%amm%'";
+                    check("SELECT _graphArSrcIndex,_graphArDstIndex,label FROM read_hop" + args +
+                              ") WHERE label LIKE '%amm%'",
+                          expected);
+                    check("SELECT _graphArSrcIndex,_graphArDstIndex,label FROM read_hop_filtered" + args +
+                              ",edge_filter='label IS NOT NULL') WHERE label LIKE '%amm%'",
+                          expected);
+                    // A throwing output predicate must not be evaluated as a traversal restriction.
+                    auto failure =
+                        this->conn.Query("SELECT label FROM read_hop" + args + ") WHERE CAST(label AS BIGINT)=1");
+                    REQUIRE(failure->HasError());
+                    REQUIRE(failure->GetError().find("Could not convert") != std::string::npos);
+                }
                 check("SELECT _graphArSrcIndex,_graphArDstIndex,label FROM read_hop" + args + ") WHERE " + sql_axis +
                           "<>" + root + " AND weight IS NULL",
                       "WITH neighborhood AS (SELECT * FROM nullable_edges WHERE " + axis + " IN (SELECT " + root +
@@ -2144,9 +2297,11 @@ TEST_CASE_METHOD(BasicGrapharFixture<FileTypeParquet>, "Concurrent graph scans p
             std::filesystem::path(path).parent_path() / directory / "grapher-analytics" / "pua_jsonl_file";
         REQUIRE(std::filesystem::is_directory(spool));
         size_t events = 0;
+        size_t files = 0;
         bool attached = false;
         for (const auto& entry : std::filesystem::directory_iterator(spool)) {
             if (!entry.is_regular_file() || entry.path().extension() != ".jsonl") continue;
+            ++files;
             std::ifstream stream(entry.path());
             REQUIRE(stream.good());
             for (std::string line; std::getline(stream, line);) {
@@ -2161,6 +2316,7 @@ TEST_CASE_METHOD(BasicGrapharFixture<FileTypeParquet>, "Concurrent graph scans p
             }
         }
         REQUIRE(attached == expect_attach);
+        REQUIRE(files == 1);
         return events;
     };
     (void)ExtensionHelper::LoadExtension(db, "duckdb_graphar");
@@ -2198,7 +2354,15 @@ TEST_CASE_METHOD(BasicGrapharFixture<FileTypeParquet>, "Concurrent graph scans p
         const auto observer_result = shared.get();
         REQUIRE(observer_result.first == first_degree + 2);
         REQUIRE(observer_result.second == (first_degree + 2) * (first_degree + 3) / 2);
-        REQUIRE(telemetry_events(first_path, "observer_analytics", false) > 0);
+        const auto observer_events = telemetry_events(first_path, "observer_analytics", false);
+        REQUIRE(observer_events > 0);
+        {
+            Connection same_config(db);
+            same_config.Query("SET graphar_pua_sink_jsonl_file_path='" + observer_spool.generic_string() + "'")
+                ->ThrowIfError();
+            same_config.Query("SELECT sum(weight) FROM shared_graph.main.Person_knows_Person")->ThrowIfError();
+        }
+        REQUIRE(telemetry_events(first_path, "observer_analytics", false) > observer_events);
         auto size = conn.Query(
             "SELECT estimated_size FROM duckdb_tables() WHERE database_name='shared_graph' "
             "AND table_name='Person_knows_Person'");
@@ -2206,7 +2370,17 @@ TEST_CASE_METHOD(BasicGrapharFixture<FileTypeParquet>, "Concurrent graph scans p
         REQUIRE(size->Collection().GetValue(0, 0).GetValue<int64_t>() == first_degree + 2);
         REQUIRE(telemetry_events(second_path) > 0);
     }
+    const auto before_reuse = telemetry_events(first_path);
+    {
+        Connection same_config(db);
+        const auto spool = std::filesystem::path(first_path).parent_path() / "analytics";
+        same_config.Query("SET graphar_pua_sink_jsonl_file_path='" + spool.generic_string() + "'")->ThrowIfError();
+        auto result = same_config.Query("SELECT sum(weight) FROM shared_graph.main.Person_knows_Person");
+        result->ThrowIfError();
+        REQUIRE(result->Collection().GetValue(0, 0).GetValue<int64_t>() == (first_degree + 2) * (first_degree + 3) / 2);
+    }
     const auto first_events = telemetry_events(first_path);
+    REQUIRE(first_events > before_reuse);
     const auto second_events = telemetry_events(second_path);
     REQUIRE(verify(conn, first_path) == expected);
     REQUIRE(telemetry_events(first_path) > first_events);

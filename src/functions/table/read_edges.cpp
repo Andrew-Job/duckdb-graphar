@@ -98,6 +98,7 @@ static void InitFunction(TableFunction& read_edges) {
     read_edges.init_global = ReadEdges::InitScan;
     read_edges.init_local = ReadEdges::InitScanLocal;
     read_edges.filter_pushdown = true;
+    read_edges.pushdown_expression = graphar_scan::ScanPushdownExpression;
     read_edges.filter_prune = true;
     read_edges.projection_pushdown = true;
     read_edges.statistics = ReadEdges::GetStatistics;

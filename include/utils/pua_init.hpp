@@ -7,8 +7,14 @@
 #include <duckdb/common/constants.hpp>
 #include <duckdb/common/types/uuid.hpp>
 #include <duckdb/main/client_context.hpp>
+#include <duckdb/storage/object_cache.hpp>
 
+#include <algorithm>
+#include <memory>
+#include <mutex>
 #include <string_view>
+#include <utility>
+#include <vector>
 
 namespace duckdb {
 
@@ -55,22 +61,73 @@ private:
 
 namespace usage_analytics {
 
-// A connection owns its analytics tracker and query namespace. The existing
-// sink registry is used only as a source of factories, never initialized or
-// reconfigured by SQL execution. Each tracker owns its sink instances.
-struct AnalyticsState final : ClientContextState {
-    explicit AnalyticsState(ClientContext& context) {
-        DuckDBPuaConfig analytics_config(context);
-        tracker.register_sinks_from(analytics::usage_analytics::Tracker::GetInstance());
-        tracker.set_module("duckdb_graphar");
-        tracker.init(std::cref(analytics_config));
-        // The extension registers only this sink. Failed initialization removes
-        // it from the tracker; do not prepare events that cannot be emitted.
-        if (!tracker.find_sink("jsonl_file")) tracker.disable();
+struct AnalyticsTracker {
+    explicit AnalyticsTracker(const DuckDBPuaConfig& config) : config(config) {}
+
+    void Initialize() {
+        std::call_once(initialized, [&] {
+            auto value = std::make_unique<analytics::usage_analytics::Tracker>();
+            value->register_sinks_from(analytics::usage_analytics::Tracker::GetInstance());
+            value->set_module("duckdb_graphar");
+            value->init(std::cref(config));
+            if (!value->find_sink("jsonl_file")) value->disable();
+            tracker = std::move(value);
+        });
     }
 
+    const DuckDBPuaConfig config;
+    std::once_flag initialized;
+    std::unique_ptr<analytics::usage_analytics::Tracker> tracker;
+};
+
+// Keep live configurations reusable and retain only the last used idle tracker.
+// Sink initialization and replacement of the retained owner happen outside the ObjectCache lock.
+struct AnalyticsCache final : ObjectCacheEntry {
+    static string ObjectType() { return "duckdb_graphar.analytics"; }
+    string GetObjectType() override { return ObjectType(); }
+    optional_idx GetEstimatedCacheMemory() const override { return {}; }
+
+    std::shared_ptr<AnalyticsTracker> Get(const DuckDBPuaConfig& config) {
+        std::shared_ptr<AnalyticsTracker> selected;
+        std::shared_ptr<AnalyticsTracker> previous;
+        {
+            std::lock_guard<std::mutex> guard(lock);
+            if (recent && recent->config.GetSection("") == config.GetSection("")) {
+                selected = recent;
+            } else {
+                std::erase_if(live, [](const auto& entry) { return entry.expired(); });
+                for (const auto& entry : live) {
+                    auto tracker = entry.lock();
+                    if (tracker && tracker->config.GetSection("") == config.GetSection("")) {
+                        selected = std::move(tracker);
+                        break;
+                    }
+                }
+                if (!selected) {
+                    selected = std::make_shared<AnalyticsTracker>(config);
+                    live.emplace_back(selected);
+                }
+                previous = std::exchange(recent, selected);
+            }
+        }
+        selected->Initialize();
+        return selected;
+    }
+
+private:
+    std::mutex lock;
+    std::vector<std::weak_ptr<AnalyticsTracker>> live;
+    std::shared_ptr<AnalyticsTracker> recent;
+};
+
+struct AnalyticsState final : ClientContextState {
+    explicit AnalyticsState(ClientContext& context)
+        : shared(ObjectCache::GetObjectCache(context)
+                     .GetOrCreate<AnalyticsCache>("duckdb_graphar.analytics")
+                     ->Get(DuckDBPuaConfig(context))) {}
+
     const std::string id = UUID::ToString(UUID::GenerateRandomUUID());
-    analytics::usage_analytics::Tracker tracker;
+    std::shared_ptr<AnalyticsTracker> shared;
 };
 
 inline std::string GetActiveQueryId(ClientContext& context, const AnalyticsState& state) {
@@ -87,7 +144,7 @@ template <class Fill>
 inline void EmitEvent(ClientContext& context, analytics::usage_analytics::EventCode code, Fill&& fill) noexcept {
     try {
         auto state = context.registered_state->GetOrCreate<AnalyticsState>("duckdb_graphar.analytics", context);
-        auto& tracker = state->tracker;
+        auto& tracker = *state->shared->tracker;
         if (tracker.disabled()) return;
         boost::json::object payload;
         fill(payload);

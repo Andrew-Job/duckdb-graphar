@@ -88,6 +88,7 @@ public:
     int64_t VertexCount(ClientContext& context);
     // Endpoint domain for a full edge relation, not its observed distinct count.
     std::optional<int64_t> VertexCount(ClientContext& context, const graphar::GraphInfo& graph, bool source);
+    std::optional<int64_t> KnownVertexCount(bool source = true);
     std::optional<int64_t> KnownTotal(bool verified_only = false);
     // Planning estimate and whether it is exact (computed from a complete layout).
     // Bounded count sampling reuses snapshot counts; estimates never replace the physical total.

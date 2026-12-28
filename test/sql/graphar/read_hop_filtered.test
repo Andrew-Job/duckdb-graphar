@@ -15,13 +15,41 @@ SELECT COUNT(*) FROM read_hop_filtered('{WORKING_DIRECTORY}/data/snap-musae-gith
 17457
 
 query I
-SELECT COUNT(*) FROM read_hop_filtered('{WORKING_DIRECTORY}/data/snap-musae-github/graphar/Git.graph.yaml', src='Person', type='knows', dst='Person', vids=[1, 10], edge_filter='true');
+SELECT COUNT(*) FROM read_hop_filtered(graphPath='{WORKING_DIRECTORY}/data/snap-musae-github/graphar/Git.graph.yaml', src='Person', type='knows', dst='Person', vids=[1, 10], edge_filter='true');
 ----
 18247
 
+# EdgeInfo YAML through the explicit keyword-only argument.
+query I
+SELECT COUNT(*) FROM read_hop_filtered(edgePath='{WORKING_DIRECTORY}/data/snap-musae-github/graphar/Person_knows_Person.edge.yaml', vid=10, edge_filter='true');
+----
+17457
+
+query I
+SELECT COUNT(*) FROM read_hop_filtered(edgePath='{WORKING_DIRECTORY}/data/snap-musae-github/graphar/Person_knows_Person.edge.yaml', vids=[1, 10], edge_filter='_graphArDstIndex != 2370');
+----
+18209
+
+# The predicate remains required for EdgeInfo binding.
+statement error
+SELECT COUNT(*) FROM read_hop_filtered(edgePath='{WORKING_DIRECTORY}/data/snap-musae-github/graphar/Person_knows_Person.edge.yaml', vid=10);
+----
+read_hop_filtered requires edge_filter
+
+# Positional EdgeInfo binding.
+query I
+SELECT COUNT(*) FROM read_hop_filtered('{WORKING_DIRECTORY}/data/snap-musae-github/graphar/Person_knows_Person.edge.yaml', vids=[1, 10], edge_filter='_graphArDstIndex != 2370');
+----
+18209
 
 statement ok
 ATTACH '{WORKING_DIRECTORY}/data/snap-musae-github/graphar/Git.graph.yaml' as git(type duckdb_graphar);
+
+# An explicit catalog selects table binding.
+statement error
+SELECT COUNT(*) FROM read_hop_filtered('{WORKING_DIRECTORY}/data/snap-musae-github/graphar/Person_knows_Person.edge.yaml', catalog='git', vid=10, edge_filter='true');
+----
+not found
 
 query I
 SELECT COUNT(*) FROM read_hop_filtered('Person_knows_Person', vid=10, edge_filter='true');

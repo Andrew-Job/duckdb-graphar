@@ -24,6 +24,8 @@ class ReadHopFiltered : public ReadBase<ReadHopFiltered> {
 public:
     static unique_ptr<FunctionData> BindGraphPath(ClientContext& context, TableFunctionBindInput& input,
                                                   vector<LogicalType>& return_types, vector<Identifier>& names);
+    static unique_ptr<FunctionData> BindEdgePath(ClientContext& context, TableFunctionBindInput& input,
+                                                 vector<LogicalType>& return_types, vector<Identifier>& names);
     static unique_ptr<FunctionData> BindEdgeCatalog(ClientContext& context, TableFunctionBindInput& input,
                                                     vector<LogicalType>& return_types, vector<Identifier>& names);
     static unique_ptr<FunctionData> FinishBind(ClientContext& context, TableFunctionBindInput& input,

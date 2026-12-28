@@ -113,42 +113,47 @@ public:
         if (!keep_statistics || row_groups.empty()) partition_stats = vector<PartitionStatistics>();
     }
 
+    bool CanCheckStatistics(idx_t projection, const LogicalType& logical_type, const ExpressionFilter& filter,
+                            bool prove) const {
+        // Parquet min/max alone do not describe NaN or a conversion to another logical type.
+        const auto& type = types[projection];
+        return !partition_stats.empty() && type == logical_type && !type.IsNested() &&
+               type.InternalType() != PhysicalType::FLOAT && type.InternalType() != PhysicalType::DOUBLE &&
+               (prove || (!filter.expr->IsVolatile() && !filter.expr->CanThrow()));
+    }
+
+    FilterPropagateResult CheckRowGroupStatistics(ClientContext& context, idx_t projection,
+                                                  const ExpressionFilter& filter, size_t index) const {
+        const auto& part = partition_stats[index];
+        auto stats = part.partition_row_group
+                         ? part.partition_row_group->GetColumnStatistics(StorageIndex(columns[projection]))
+                         : nullptr;
+        return stats && stats->GetType() == types[projection] ? filter.CheckStatistics(context, *stats)
+                                                              : FilterPropagateResult::NO_PRUNING_POSSIBLE;
+    }
+
     // Return a proof only for the surviving ranges, using the same statistics
     // pass that establishes rejection. The caller decides proof stability.
     bool PruneRanges(ClientContext& context, idx_t projection, const LogicalType& logical_type,
                      const ExpressionFilter& filter, RowRanges& ranges, bool prove) const {
-        // Parquet min/max alone do not describe NaN or a conversion to another logical type.
-        const auto& type = types[projection];
-        if (partition_stats.empty() || !RowGroupsCover(ranges, row_groups) || type != logical_type || type.IsNested() ||
-            type.InternalType() == PhysicalType::FLOAT || type.InternalType() == PhysicalType::DOUBLE)
+        if (!CanCheckStatistics(projection, logical_type, filter, prove) || !RowGroupsCover(ranges, row_groups))
             return false;
-        // A stable truth-proof candidate has already passed these checks
-        // during scan planning. Other filters still need the pruning guard.
-        if (!prove && (filter.expr->IsVolatile() || filter.expr->CanThrow())) return false;
         RowRanges kept(ranges.get_allocator().resource());
         std::optional<int64_t> rejected_end;
         bool all_true = prove;
         VisitIntersectingRowGroups(ranges, row_groups, 0, [&](size_t index) {
-            const auto& part = partition_stats[index];
-            auto stats = part.partition_row_group
-                             ? part.partition_row_group->GetColumnStatistics(StorageIndex(columns[projection]))
-                             : nullptr;
-            if (stats && stats->GetType() == type) {
-                const auto check = filter.CheckStatistics(context, *stats);
-                if (check == FilterPropagateResult::FILTER_ALWAYS_FALSE ||
-                    check == FilterPropagateResult::FILTER_FALSE_OR_NULL) {
-                    const auto& group = row_groups[index];
-                    const auto begin = rejected_end.value_or(ranges.front().first);
-                    // Gaps in the candidates need not split kept intervals:
-                    // the final intersection restores the original selection.
-                    if (begin < group.first) kept.emplace_back(begin, group.first);
-                    rejected_end = group.second;
-                    return true;
-                }
-                all_true &= check == FilterPropagateResult::FILTER_ALWAYS_TRUE;
-            } else {
-                all_true = false;
+            const auto check = CheckRowGroupStatistics(context, projection, filter, index);
+            if (check == FilterPropagateResult::FILTER_ALWAYS_FALSE ||
+                check == FilterPropagateResult::FILTER_FALSE_OR_NULL) {
+                const auto& group = row_groups[index];
+                const auto begin = rejected_end.value_or(ranges.front().first);
+                // Gaps in the candidates need not split kept intervals:
+                // the final intersection restores the original selection.
+                if (begin < group.first) kept.emplace_back(begin, group.first);
+                rejected_end = group.second;
+                return true;
             }
+            all_true &= check == FilterPropagateResult::FILTER_ALWAYS_TRUE;
             return true;
         });
         // Without a rejected group, retain the original ranges without any

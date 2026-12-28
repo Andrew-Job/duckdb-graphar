@@ -15,7 +15,7 @@ SELECT COUNT(*) FROM two_hop('{WORKING_DIRECTORY}/data/snap-musae-github/graphar
 17457
 
 query I
-SELECT COUNT(*) FROM two_hop('{WORKING_DIRECTORY}/data/snap-musae-github/graphar/Git.graph.yaml', src='Person', type='knows', dst='Person', vids=[1, 10]);
+SELECT COUNT(*) FROM two_hop(graphPath='{WORKING_DIRECTORY}/data/snap-musae-github/graphar/Git.graph.yaml', src='Person', type='knows', dst='Person', vids=[1, 10]);
 ----
 18247
 

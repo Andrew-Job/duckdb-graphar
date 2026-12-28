@@ -119,10 +119,8 @@ public:
             finish_empty();
             return;
         }
-        // R and X are disjoint in the vertex domain. If they cover every
-        // eligible second-hop anchor, no second-phase output is possible.
-        // The input lengths give a cheap necessary bound; count only the
-        // existing sparse members or bitmap words when coverage is possible.
+        // Skip the second phase if roots and exclusions cover its anchor domain.
+        // Input lengths give a cheap necessary bound for coverage.
         bool single_phase = false;
         const auto input_bound = std::min<uint64_t>(root_ids.size(), vertex_count);
         const auto exclusion_bound = std::min<uint64_t>(excluded_ids.size(), vertex_count);
@@ -138,8 +136,7 @@ public:
                 // All remaining input roots have now been validated.
                 single_phase = roots->Contains(*second_singleton);
                 if (single_phase && !root_anchor) {
-                    // No second frontier needs the original membership now.
-                    // Reserve only the selected root, not every root partition.
+                    // A singleton-only phase needs only the selected root.
                     roots = std::make_unique<ChunkFrontier>(vertex_chunk_size, memory.get(), vertex_count);
                     ChunkFrontier::Inserter(*roots).Insert(*second_singleton);
                 }
@@ -193,6 +190,8 @@ public:
     GraphScanLayout& Layout() const { return *layout; }
 
     static void SetCommonParameters(TableFunction& fun) {
+        fun.order_preservation_type = OrderPreservationType::NO_ORDER;
+        fun.pushdown_expression = ScanPushdownExpression;
         fun.projection_pushdown = true;
         fun.filter_pushdown = true;
         fun.filter_prune = true;

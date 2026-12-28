@@ -156,10 +156,7 @@ int64_t GraphArCounts::VertexCount(ClientContext& context) { return Reader(conte
 
 int64_t GraphArCounts::Reader::VertexCount() {
     context.BlockingInterruptCheck();
-    {
-        std::lock_guard<std::mutex> guard(counts.lock);
-        if (counts.vertices[0]) return *counts.vertices[0];
-    }
+    if (auto count = counts.KnownVertexCount()) return *count;
     const auto& vertex = std::get<std::shared_ptr<graphar::VertexInfo>>(counts.info);
     const auto count = ReadCount(vertex->GetVerticesNumFilePath());
     std::lock_guard<std::mutex> guard(counts.lock);
@@ -254,10 +251,7 @@ std::optional<int64_t> GraphArCounts::VertexCount(ClientContext& context, const 
     const auto same_type = edge->GetSrcType() == edge->GetDstType();
     const auto axis = source ? 0 : 1;
     const auto slot = same_type ? 0 : axis;
-    {
-        std::lock_guard<std::mutex> guard(lock);
-        if (vertices[slot]) return vertices[slot];
-    }
+    if (auto count = KnownVertexCount(source)) return count;
     // Reuse count files that also establish scan geometry when this endpoint
     // has an adjacency layout (or both endpoints have the same vertex type).
     for (auto adjacency : all_adj_list_types) {
@@ -271,6 +265,13 @@ std::optional<int64_t> GraphArCounts::VertexCount(ClientContext& context, const 
     const auto count = ReadVertexCount(context, vertex, prefix);
     std::lock_guard<std::mutex> guard(lock);
     if (!vertices[slot]) vertices[slot] = count;
+    return vertices[slot];
+}
+
+std::optional<int64_t> GraphArCounts::KnownVertexCount(bool source) {
+    const auto* edge = std::get_if<std::shared_ptr<graphar::EdgeInfo>>(&info);
+    const auto slot = !source && edge && (*edge)->GetSrcType() != (*edge)->GetDstType() ? 1 : 0;
+    std::lock_guard<std::mutex> guard(lock);
     return vertices[slot];
 }
 
@@ -354,9 +355,7 @@ std::pair<std::optional<int64_t>, bool> GraphArCounts::EdgeTotal(ClientContext& 
             }
         }
     }
-    // Complete any layout whose remaining count reads fit the same budget,
-    // including a large layout populated by previous selective scans. Discover
-    // missing partitions from the existing map, without reading cached counts.
+    // Complete layouts whose missing counts fit the read budget.
     int64_t missing_chunks[sample_budget];
     int64_t missing_count = 0;
     bool complete = false;
@@ -494,8 +493,7 @@ std::pair<std::optional<int64_t>, bool> GraphArCounts::EdgeTotal(ClientContext& 
     }
     int64_t lower_bound = layout.rows;
     for (const auto& [_, published] : layouts) lower_bound = std::max(lower_bound, published.rows);
-    // Sampling is not a cardinality proof. In particular, zero sampled edges
-    // cannot establish an empty relation. Do not publish it as a physical total.
+    // Zero sampled edges do not prove an empty relation.
     if (!lower_bound && estimate == 0) return {std::nullopt, false};
     constexpr auto max_count = std::numeric_limits<int64_t>::max();
     const auto rounded =

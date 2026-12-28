@@ -99,10 +99,7 @@ inline ScanSpec BuildEdgeScanSpec(ClientContext& context, const graphar::EdgeInf
     auto score = [&](int col) { return std::make_tuple(coverage[col], !ordered[col], spec.membership[col].empty()); };
     preferred = score(1) < score(0) ? 1 : 0;
     const auto alternative = 1 - preferred;
-    // Coverage is an upper bound on candidate VIDs, not edge cost. A
-    // materially more selective alternative may justify a wider bound.
-    // Probe the alternative first, and only compare with a sampled preferred
-    // membership if it is itself uncertain and can be sampled usefully.
+    // Compare VID coverage with bounded membership samples, not edge cost.
     // An unordered unknown cannot be compared with a VID-density sample.
     if (ordered[alternative] && pruners[alternative] && (!pruners[preferred] || ordered[preferred])) {
         const auto sample =

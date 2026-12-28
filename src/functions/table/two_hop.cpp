@@ -67,6 +67,7 @@ void TwoHop::SetTableFunctionParamsCommon(TableFunction& fun) {
     fun.init_global = Init;
     fun.init_local = InitLocal;
     graphar_scan::HopScanGlobal::SetCommonParameters(fun);
+    fun.cardinality = HopBase::Cardinality;
 }
 
 //-------------------------------------------------------------------

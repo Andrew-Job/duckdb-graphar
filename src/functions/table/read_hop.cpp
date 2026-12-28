@@ -55,6 +55,7 @@ void ReadHop::SetTableFunctionParamsCommon(TableFunction& fun) {
     fun.init_global = InitWrapper;
     fun.init_local = InitLocalWrapper;
     graphar_scan::HopScanGlobal::SetCommonParameters(fun);
+    fun.cardinality = HopBase::Cardinality;
 }
 
 TableFunctionSet ReadHop::GetFunctions() {
@@ -70,7 +71,7 @@ TableFunctionSet ReadHop::GetFunctions() {
     SetEdgePathTableFunctionParams(read_hop_edge_path);
     read_hop.AddFunction(read_hop_edge_path);
 
-    // Edge-path/catalog overload: read_hop(edge.yaml, [vids|vid]) or read_hop(table, catalog=..., [vids|vid]).
+    // Attached edge table overload: read_hop(table, catalog=..., [vids|vid]).
     TableFunction read_hop_edge_catalog("", {}, Execute, BindEdgeCatalog);
     SetEdgeCatalogTableFunctionParams(read_hop_edge_catalog);
     read_hop.AddFunction(read_hop_edge_catalog);

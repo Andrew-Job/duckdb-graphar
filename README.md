@@ -13,7 +13,7 @@ semantics, and query examples.
 
 ## DeepWiki
 
-A high-level introduction to the DuckDB GraphAr extension, explaining its architecture and key components, as well as a description of the overall system design, major subsystems, and how they integrate to enable SQL querying of Apache GraphAr data through DuckDB is contained in the [DeepWiki](https://deepwiki.com/lithium-tech/duckdb-graphar)
+[Architecture and component overview](https://deepwiki.com/lithium-tech/duckdb-graphar).
 
 ## Dependencies
 
@@ -101,22 +101,15 @@ The following graphs are produced:
 
 ## Querying edges and neighborhoods
 
-After attaching a graph, use ordinary SQL joins and filters on its tables.
-The edge scanner uses GraphAr adjacency layouts and CSR offsets for recognized
-endpoint restrictions, including applicable runtime JOIN filters from DuckDB.
-It can select source- or destination-aligned layouts when available.
+Attached vertex and edge tables support SQL joins and filters. Recognized
+endpoint predicates and applicable runtime JOIN filters can restrict GraphAr
+adjacency scans.
 
-Use `read_edges` for ordinary edge queries (including one-hop neighbors),
-`two_hop` for topology-only two-hop neighborhoods, and `read_hop_filtered`
-with `edge_filter` for traversal predicates. The latter two return edge
-neighborhoods, not individual two-edge paths per root. `read_hop` uses the same
-scanner with properties. All hop functions accept `direction` and `excluded_vids`;
-`read_hop_filtered` requires an explicit traversal predicate.
-
-See [the function reference](docs/functions.md#read_edges) for details and
-limitations, including SQL examples for batched joins and vertex exclusion.
-Actual pruning depends on the DuckDB plan and the available GraphAr layout;
-no particular speedup is implied.
+Use `read_edges` for ordinary edge queries, `two_hop` for topology-only
+neighborhoods, `read_hop` for neighborhoods with properties, and
+`read_hop_filtered` for traversal predicates. Hop functions return edge
+neighborhoods rather than per-root paths. See the [function reference](docs/functions.md)
+for parameters, pruning limitations and examples.
 
 ### Data reader selection
 
@@ -124,22 +117,11 @@ no particular speedup is implied.
 SET graphar_internal_reader_type = 'auto'; -- default
 ```
 
-`auto` uses DuckDB for Parquet and GraphAr/Arrow for other data formats;
-`arrow` selects GraphAr/Arrow; `duckdb` requires Parquet, except for the
-explicit CSV topology path in `two_hop`. The shared scanner used by vertex,
-edge and hop functions selects the backend per projected physical group.
-Parquet data and CSR offsets use DuckDB's native single-file reader in the
-executing query context. In `auto`, binary counts use DuckDB's filesystem for
-relations with Parquet property groups or Parquet adjacency lists, and
-GraphAr/Arrow otherwise.
-Explicit modes select their corresponding count filesystem. Graph metadata and
-non-Parquet offset files use GraphAr/Arrow.
-
-See [edge cardinality and optional totals](docs/functions.md#optional-edge-cardinality-metadata)
-for planning costs and metadata that avoids cold partition count reads.
-
-See [scan execution and memory](docs/functions.md#read_edges) for memory accounting
-and scan constraints.
+`auto` uses DuckDB for Parquet and GraphAr/Arrow for other formats;
+`arrow` selects GraphAr/Arrow; `duckdb` requires Parquet, except for the explicit
+CSV topology path in `two_hop`. Graph metadata and non-Parquet offsets use
+GraphAr/Arrow. See [scan execution, statistics and memory](docs/functions.md#read_edges)
+and [S3 configuration](docs/s3.md) for backend-specific details.
 
 GraphAr data must be valid and remain unchanged for the lifetime of the bound
 or attached snapshot. The extension uses GraphAr format guarantees, including
@@ -149,9 +131,6 @@ monotone CSR offsets. It is not a GraphAr dataset validator.
 **Security:** GraphAr SDK metadata and compatibility reads may bypass DuckDB's
 filesystem restrictions. Do not rely on DuckDB's external-access settings or
 filesystem allowlists to isolate untrusted SQL using this extension.
-
-For remote graphs, configure both clients as
-required by the [S3 guide](docs/s3.md).
 
 ## S3
 
@@ -173,14 +152,10 @@ spool directory and rotation behavior are controlled by these `SET` options:
 SET graphar_pua_sink_jsonl_file_path = '/path/to/analytics';
 ```
 
-These options are read lazily at the first telemetry event (the first graph
-attach or read), so you can `SET` them any time before performing the first
-graph operation in that connection. Each connection owns its analytics
-tracker and its sink instances. Its effective settings are fixed at its first
-telemetry event. Session-local overrides do not affect other connections;
-database-global defaults follow DuckDB's normal settings scope. The existing JSONL
-protocol and rotation settings are used, with a separate tracker identifier
-and spool stream for each connection.
+Telemetry settings are fixed at the first event in each connection. Connections
+in the same database instance with matching settings may share a tracker and
+spool stream. Query identities remain connection-specific. Session-local
+settings do not affect other connections.
 
 ## Running tests
 

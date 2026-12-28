@@ -1,6 +1,7 @@
 #pragma once
 
 #include "functions/table/read_base.hpp"
+#include "readers/adjacency_frontier.hpp"
 #include "readers/scan_memory.hpp"
 #include "storage/graphar_catalog.hpp"
 #include "storage/graphar_schema_entry.hpp"
@@ -15,6 +16,7 @@
 
 #include <algorithm>
 #include <filesystem>
+#include <limits>
 #include <span>
 
 namespace duckdb {
@@ -82,18 +84,61 @@ private:
 
 class HopBase {
 public:
-    static bool IsPathArgument(const std::string& arg) {
-        if (arg.find('/') != std::string::npos || arg.find('\\') != std::string::npos) {
-            return true;
-        }
-        auto dot = arg.rfind('.');
-        if (dot != std::string::npos) {
-            auto ext = arg.substr(dot);
-            if (ext == ".yaml" || ext == ".yml") {
-                return true;
+    static unique_ptr<NodeStatistics> Cardinality(ClientContext& context, const FunctionData* bind_data) {
+        const auto& bind = bind_data->Cast<HopBaseBindData>();
+        const auto roots = bind.GetVids();
+        if (roots.empty()) return make_uniq<NodeStatistics>(0, 0);
+        auto& counts = bind.GetCounts();
+        // A selective traversal can use offsets without reading edge counts.
+        const auto verified = counts.KnownTotal(true);
+        const auto total = verified ? verified : counts.KnownTotal();
+        long double estimate = roots.size();
+        if (total) {
+            auto vertices = counts.KnownVertexCount();
+            if (!vertices) {
+                // Execution needs this count if any root survives the mask.
+                const auto excluded = bind.GetExcludedVids();
+                bool needs_count = std::find(excluded.begin(), excluded.end(), roots.front()) == excluded.end();
+                if (!needs_count && roots.size() > 1) {
+                    const auto width = bind.Adjacency() == graphar::AdjListType::ordered_by_source
+                                           ? bind.edge_info->GetSrcChunkSize()
+                                           : bind.edge_info->GetDstChunkSize();
+                    graphar_scan::ScanMemoryResource memory(context);
+                    graphar_scan::ChunkFrontier mask(width, &memory);
+                    graphar_scan::ChunkFrontier::Inserter insert(mask);
+                    idx_t checked = 0;
+                    for (auto vid : excluded) {
+                        if (checked++ % STANDARD_VECTOR_SIZE == 0) context.InterruptCheck();
+                        insert.Insert(vid);
+                    }
+                    for (auto vid : roots.subspan(1)) {
+                        if (checked++ % STANDARD_VECTOR_SIZE == 0) context.InterruptCheck();
+                        if (!mask.Contains(vid)) {
+                            needs_count = true;
+                            break;
+                        }
+                    }
+                }
+                if (needs_count) vertices = GraphArCounts::Reader(context, counts).VertexCount(bind.Adjacency());
+            }
+            if (vertices && *vertices > 0) {
+                const auto degree = static_cast<long double>(*total) / *vertices;
+                estimate = std::min<long double>(*vertices, roots.size() * (1 + degree)) * degree;
             }
         }
-        return false;
+        const auto limit = std::numeric_limits<int64_t>::max();
+        const auto rows = estimate >= static_cast<long double>(limit)
+                              ? static_cast<idx_t>(limit)
+                              : static_cast<idx_t>(std::max<long double>(1, estimate));
+        if (verified) {
+            const auto max_rows = static_cast<idx_t>(*verified);
+            return make_uniq<NodeStatistics>(std::min(rows, max_rows), max_rows);
+        }
+        return make_uniq<NodeStatistics>(rows);
+    }
+
+    static bool IsPathArgument(const std::string& arg) {
+        return arg.find_first_of("/\\") != std::string::npos || arg.ends_with(".yaml") || arg.ends_with(".yml");
     }
 
     static bool IsNamedParamSet(TableFunctionBindInput& input, const char* name) {
@@ -113,7 +158,7 @@ public:
         } else if (IsPathArgument(bind_data.table_name)) {
             DUCKDB_LOG_WARNING(context,
                                "Passing an EdgeInfo path as a positional table name is deprecated; "
-                               "use edgePath= where supported, an attached edge table, or a graph-path signature.");
+                               "use edgePath=, an attached edge table, or a graph-path signature.");
             SetBindDataByEdgePath(context, input, bind_data);
             return;
         }
@@ -217,16 +262,7 @@ public:
     }
     static void SetBindDataByGraphPath(ClientContext& context, TableFunctionBindInput& input,
                                        HopBaseBindData& bind_data) {
-        std::string file_path;
-        if (!input.inputs.empty()) {
-            file_path = StringValue::Get(input.inputs[0]);
-        } else {
-            auto graph_path_it = input.named_parameters.find(Identifier("graphPath"));
-            if (graph_path_it == input.named_parameters.end() || graph_path_it->second.IsNull()) {
-                throw BinderException("Missing 'graphPath' argument");
-            }
-            file_path = StringValue::Get(graph_path_it->second);
-        }
+        const auto file_path = StringValue::Get(input.inputs[0]);
         bind_data.graph_path = file_path;
 
         const auto src_type = StringValue::Get(input.named_parameters.at("src"));
@@ -325,9 +361,8 @@ public:
         SetFunctionVidsParams(fun);
     }
 
-    // Overload for the edge-path / catalog modes:
-    //   read_hop(edge.yaml, [vids|vid])   - edge info file - !!!DEPRECATED!!!
-    //   read_hop(table, catalog, [vids|vid]) - catalog table lookup
+    // Overload for an attached edge table:
+    //   read_hop(table, catalog, [vids|vid])
     static void SetEdgeCatalogFunctionParams(TableFunction& fun) {
         fun.GetSignature().AddParameter("table", LogicalType::VARCHAR);
         fun.GetSignature().AddKeywordOnly("catalog", LogicalType::VARCHAR, Value());

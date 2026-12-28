@@ -88,6 +88,7 @@ static void InitFunction(TableFunction& read_vertices) {
     read_vertices.init_global = ReadVertices::InitScan;
     read_vertices.init_local = ReadVertices::InitScanLocal;
     read_vertices.filter_pushdown = true;
+    read_vertices.pushdown_expression = graphar_scan::ScanPushdownExpression;
     read_vertices.filter_prune = true;
     read_vertices.projection_pushdown = true;
     read_vertices.statistics = ReadVertices::GetStatistics;

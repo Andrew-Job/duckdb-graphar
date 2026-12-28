@@ -308,6 +308,8 @@ public:
     vector<idx_t> generated_columns;
     bool staged_predicates = false;
     std::vector<NativeFilter> native_filters;
+    // Only mutable optional bounds need another statistics check after task preparation.
+    std::vector<std::pair<idx_t, idx_t>> dynamic_filters;
     std::vector<idx_t> generated_filters;
     std::vector<idx_t> output_generated_filters;
     std::atomic<idx_t> profiled_row_groups_to_scan{0};
@@ -327,12 +329,18 @@ private:
                 (late ? output_generated_filters : generated_filters).push_back(i);
                 continue;
             }
-            for (auto& group : groups) {
+            for (idx_t j = 0; j < groups.size(); ++j) {
+                auto& group = groups[j];
                 const auto position = std::find(group.destinations.begin(), group.destinations.end(), col);
                 if (position != group.destinations.end()) {
                     filter.group_projection = position - group.destinations.begin();
                     (late ? group.output_filter_indices : group.filter_indices).push_back(i);
                     (late ? group.output_predicate_group : group.predicate_group) = true;
+                    // A root phase must still discover all eligible neighbors.
+                    if (output_pruning && group.use_duck && group.file_type == graphar::FileType::PARQUET &&
+                        ExpressionFilter::GetOptionalDynamicFilterData(*filter.filter)) {
+                        dynamic_filters.emplace_back(j, i);
+                    }
                     break;
                 }
             }
@@ -870,7 +878,15 @@ private:
                 }
             }
         }
+        dynamic_pruning =
+            std::any_of(global.dynamic_filters.begin(), global.dynamic_filters.end(), [&](const auto& entry) {
+                const auto& [i, j] = entry;
+                const auto& native = global.native_filters[j];
+                return task.parquet_files[i]->CanCheckStatistics(
+                    native.group_projection, global.scan_types[native.column], *native.filter, false);
+            });
         position = task.ranges.front().first;
+        dynamic_check_end = position;
     }
 
     bool TaskDone() const { return range_index == task.ranges.size(); }
@@ -881,24 +897,53 @@ private:
             // Rejected batches do not return control to DuckDB for cancellation.
             context.InterruptCheck();
             position = std::max(position, task.ranges[range_index].first);
+            if (dynamic_pruning && position >= dynamic_check_end) {
+                dynamic_check_end = task.ranges.back().second;
+                bool rejected = false;
+                for (const auto& [i, j] : global.dynamic_filters) {
+                    const auto& native = global.native_filters[j];
+                    const auto& file = task.parquet_files[i];
+                    if (!file->CanCheckStatistics(native.group_projection, global.scan_types[native.column],
+                                                  *native.filter, false))
+                        continue;
+                    const auto& row_groups = file->row_groups;
+                    const auto group =
+                        std::upper_bound(row_groups.begin(), row_groups.end(), position,
+                                         [](int64_t row, const RowRange& range) { return row < range.second; });
+                    if (group == row_groups.end()) continue;
+                    const auto check = file->CheckRowGroupStatistics(context, native.group_projection, *native.filter,
+                                                                     group - row_groups.begin());
+                    if (check == FilterPropagateResult::FILTER_ALWAYS_FALSE ||
+                        check == FilterPropagateResult::FILTER_FALSE_OR_NULL) {
+                        // Advance all property streams together without mutating their borrowed ranges.
+                        position = group->second;
+                        dynamic_check_end = position;
+                        while (!TaskDone() && task.ranges[range_index].second <= position) ++range_index;
+                        rejected = true;
+                        break;
+                    }
+                    dynamic_check_end = std::min(dynamic_check_end, group->second);
+                }
+                if (rejected) continue;
+            }
             const bool has_filters = task_has_filters;
             scan.Reset();
             auto get_cursor = [&](idx_t i, int64_t first) -> GroupCursor& {
                 if (!cursors[i]) {
                     cursors[i] = std::make_unique<GroupCursor>(
                         execution, global, global.groups[i], task, i, first, connections[i], filesystem, fs_prefix,
-                        has_filters && (i != first_group || !global.generated_filters.empty() ||
-                                        !global.output_generated_filters.empty()));
+                        dynamic_pruning || (has_filters && (i != first_group || !global.generated_filters.empty() ||
+                                                            !global.output_generated_filters.empty())));
                 }
                 return *cursors[i];
             };
             auto end = position + std::min<int64_t>(STANDARD_VECTOR_SIZE, task.ranges.back().second - position);
+            if (dynamic_pruning) end = std::min(end, dynamic_check_end);
             const auto first_end = task.ranges[range_index].second;
             if (first_end < end) {
                 const auto next = task.ranges[range_index + 1].first;
                 if (next < end) {
-                    // Only streams needed at this stage can constrain the candidate batch.
-                    // Output-only files must not fragment predicate evaluation before late materialization.
+                    // Only predicate streams constrain staged batches.
                     const bool staged = has_filters && (global.staged_predicates || !native_states.empty() ||
                                                         global.excluded || output_executor || root_task);
                     for (idx_t i = 0; i < task.parquet_files.size(); ++i) {
@@ -1191,11 +1236,8 @@ public:
         return *planning_membership;
     }
 
-    // Coarse prefix narrowing has already run. A complete partition would
-    // otherwise use its exact edge count, so do not open offsets for a fine
-    // probe unless the count can amortize vertex-level work. Actual edge
-    // savings are tested after bounded monotone mapping. Short intervals
-    // never reach this guard; no extra count is read for partial intervals.
+    // Preserve the count-only path for complete partitions unless fine probing
+    // can amortize CSR work. Partial intervals need no additional count read.
     bool AdmitEdgeMembership(GraphArCounts::Reader& counts, int64_t chunk, int64_t width, RowRange range,
                              std::optional<int64_t>& full_count) const {
         if (layout.groups.empty()) return false;
@@ -1313,6 +1355,8 @@ private:
     bool task_has_filters = false;
     idx_t first_group = 0;
     int64_t position = 0;
+    bool dynamic_pruning = false;
+    int64_t dynamic_check_end = 0;
     size_t range_index = 0;
     SelectionVector candidate_selection;
     SelectionVector filter_selection;

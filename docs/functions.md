@@ -3,7 +3,7 @@
 ## Scalar Functions
 
 - `duckdb_graphar_finalize_s3() → BOOLEAN` — process-wide S3 finalization.
-  See the [S3 lifecycle guide](s3.md#7-finalize-arrow-s3-before-process-shutdown).
+  See the [S3 lifecycle guide](s3.md#6-s3-lifecycle).
 
 ## Table Functions
 
@@ -101,7 +101,8 @@ attached GraphAr catalog.
   whether a usable runtime filter is available; `IN (SELECT ...)` does not guarantee
   exact VID selection at the storage layer.
 - Native pushed-down predicates are evaluated by DuckDB's vectorized filtering
-  machinery. Mandatory VID predicates that are exactly satisfied by ordered CSR
+  machinery. The expression pushdown callback accepts consistent, non-volatile,
+  non-throwing expressions; DuckDB decides which expressions to push. Mandatory VID predicates that are exactly satisfied by ordered CSR
   selection (or vertex range selection) need no residual evaluation. A known
   singleton anchor in an ordered layout is returned as a constant vector, without
   decoding that topology column. Output-only property data cursors are opened
@@ -130,8 +131,11 @@ is not sufficient. Proofs apply only to the same file and task ranges, including
 subdivisions of that task. Floating-point and nested
 statistics are not used for this pruning. For selectively materialized groups,
 the scan can tighten an optional runtime filter on `file_row_group_number`
-as the required physical rows advance. Query results do not depend on whether
-DuckDB applies this optional pruning; prefetch may already have read data.
+as the required physical rows advance. Mutable optional bounds (such as TopN)
+are checked again at physical row-group boundaries, using the same statistics
+rules and advancing all property streams in the same row coordinates. Query
+results do not depend on whether DuckDB applies this optional pruning; prefetch
+may already have read data.
 Physical bounds use exact counts. Without row-group geometry, data scans
 retain their requested row bounds and sequential CSR reads use native EOF.
 
@@ -383,7 +387,8 @@ FROM degree('data/snap-musae-github/graphar/Git.graph.yaml', src='Person', type=
 -- GraphInfo YAML; dst defaults to src.
 two_hop(graph_path, src='Person', type='knows', vid=42)
 two_hop(graph_path, src='Person', type='knows', dst='Person', vids=[1, 10])
--- EdgeInfo YAML (preferred direct-edge syntax).
+-- EdgeInfo YAML.
+two_hop(edge_path, vid=42)
 two_hop(edgePath=edge_path, vid=42)
 -- Attached edge table.
 two_hop(edge_table_name, catalog='git', vids=[1, 10])
@@ -419,7 +424,14 @@ Each expanded vertex is visited once. Self-loops, cycles and parallel edges
 are retained in the returned edge multiset, but do not cause repeated
 expansion of a vertex. The second phase does not expand its destinations again.
 An out-of-domain root selected for expansion causes an error. There is no
-guaranteed traversal row order.
+guaranteed traversal row order. All hop overloads advertise this to DuckDB, so
+order-sensitive sinks need not serialize an unordered hop scan.
+
+Hop cardinality estimates use the root count and available snapshot counts.
+When an edge total is known and at least one root is not excluded, planning
+may read and cache the traversal's vertex count. Cardinality estimation does not
+read edge-count files. Known vertex and edge totals supply a mean degree
+estimate; only a verified edge total supplies an upper bound.
 
 **This is not a table of length-two paths.** Each row is a single stored edge,
 not a `(root, intermediate, target)` triple. Multiple roots share the same
@@ -431,7 +443,8 @@ self-join (see below).
 
 An outer `WHERE` and applicable JOIN filters restrict the returned edges, not
 which root edges contribute neighbors. Output predicates can restrict final-phase
-CSR ranges and avoid materializing rejected rows. If no eligible second-phase
+CSR ranges and avoid materializing rejected rows. Optional output bounds are not
+used to prune rows needed to discover the root-phase frontier. If no eligible second-phase
 anchor can lie outside the roots and exclusions, the scan executes one phase
 without constructing a second frontier. Use [read_hop_filtered](#read_hop_filtered) for constraints that must affect
 which neighbors are expanded.
@@ -451,8 +464,10 @@ FROM two_hop('data/snap-musae-github/graphar/Git.graph.yaml',
 SELECT * FROM two_hop('Person_knows_Person', catalog='git', vid=42);
 ```
 
-The positional EdgeInfo path form (`two_hop(edge_path, vid=42)`) is also supported.
-If `catalog` is omitted when using a table name, normal catalog lookup is used.
+With an explicit `catalog`, the positional argument is a table name. Otherwise,
+arguments containing a path separator or ending in `.yaml` or `.yml` select
+EdgeInfo binding; other names use normal catalog lookup. Positional EdgeInfo
+paths are deprecated; use the explicit `edgePath=` form.
 
 ### read_hop
 
@@ -460,6 +475,7 @@ If `catalog` is omitted when using a table name, normal catalog lookup is used.
 
 ```sql
 read_hop(graph_path, src='Person', type='knows', vid=42)
+read_hop(edge_path, vids=[1, 10])
 read_hop(edgePath=edge_path, vids=[1, 10])
 read_hop(edge_table_name, catalog='git', vid=42)
 ```
@@ -470,8 +486,8 @@ Returns the same two-hop edge neighborhood as `two_hop`, including edge
 properties, using the shared scanner. Use `read_edges` with an endpoint VID
 predicate when only immediate neighbors are required. The direction, mask,
 root selection and ordered-adjacency requirements are the same as for `two_hop`.
-The graph-path form defaults `dst` to `src`. The `vid`/`vids` selector and
-positional EdgeInfo compatibility form are as described above.
+The graph-path form defaults `dst` to `src`. The `vid`/`vids` selector is
+the same as for `two_hop`.
 
 `WHERE` is applied to the returned rows, not to the frontier. For a predicate
 that must restrict traversal itself, use `read_hop_filtered` with an explicit
@@ -493,6 +509,10 @@ WHERE _graphArDstIndex <> 100;
 ```sql
 read_hop_filtered(graph_path, src='Person', type='knows', vid=42,
                   edge_filter='SQL boolean expression')
+read_hop_filtered(edge_path, vid=42,
+                  edge_filter='SQL boolean expression')
+read_hop_filtered(edgePath=edge_path, vid=42,
+                  edge_filter='SQL boolean expression')
 read_hop_filtered(edge_table_name, catalog='git', vids=[1, 10],
                   edge_filter='SQL boolean expression')
 ```
@@ -502,9 +522,7 @@ read_hop_filtered(edge_table_name, catalog='git', vids=[1, 10],
 Returns the same kind of two-hop edge neighborhood as `two_hop`, including
 edge properties. The direction, mask and ordered-adjacency requirements are
 the same as for `two_hop`. The graph-path form accepts `dst` (default: `src`).
-The root selector is the same as for `two_hop`. The positional EdgeInfo path compatibility
-form is also accepted via the table/path overload when `catalog` is omitted;
-there is no separate `edgePath=` overload for `read_hop_filtered`.
+The root selector is the same as for `two_hop`.
 
 `edge_filter` is a required non-NULL `VARCHAR` argument. It contains a
 scalar SQL boolean expression over edge columns, bound once during function

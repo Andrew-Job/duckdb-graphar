@@ -224,13 +224,11 @@ MembershipBlockResult MapMembershipBlock(RowRange block, std::span<const RowRang
         end = physical.second;
         if (physical.first == physical.second) continue;
         const auto previous = rows.empty() ? begin : rows.back().second;
-        // A complete physical edge file between surviving intervals can be
-        // omitted without opening data metadata. Avoid rounding overflow.
+        // Whole-file gaps avoid opening data metadata.
         const bool whole_file = skips_file(previous, physical.first);
         if (whole_file) file_gaps += physical.first - previous;
         kept += physical.second - physical.first;
-        // Retaining a one- or two-row gap avoids an extra two-coordinate
-        // range descriptor. Do not fill a gap that omits an entire file.
+        // Merge short gaps unless they skip a whole file.
         if (!rows.empty() && !whole_file && physical.first - previous <= 2) {
             kept += physical.first - previous;
             rows.back().second = physical.second;
@@ -244,10 +242,8 @@ MembershipBlockResult MapMembershipBlock(RowRange block, std::span<const RowRang
     if (skips_file(last, end)) file_gaps += end - last;
     const auto removed = end - begin - kept;
     const auto other_gaps = removed - file_gaps;
-    // Use separate work bounds for ordinary gaps and complete-file gaps.
-    // The former must justify their own fragmentation even when the latter
-    // already pay for the initial probe. These are row-unit work heuristics,
-    // not estimates of Parquet decoding cost or elapsed time.
+    // Assess ordinary and whole-file gaps separately in row-work units,
+    // not decoding cost or elapsed time.
     const auto overhead =
         static_cast<uint64_t>(block.second - block.first) + 2 * static_cast<uint64_t>(candidates.size()) + 2;
     if (other_gaps >= kept && static_cast<uint64_t>(other_gaps) >= overhead) return {true, last == end};
@@ -307,8 +303,7 @@ public:
                 if (result.refined) {
                     stride = batch_size;
                 } else {
-                    // A physically weak block also triggers backoff. Its
-                    // coarse interval is already mapped, so retain that work.
+                    // Back off and reuse the mapped coarse interval.
                     skip = stride;
                     GrowStride(batch_size);
                 }
@@ -317,9 +312,7 @@ public:
                 mapped_vid_end = result.includes_end ? block.second : 0;
                 return pop_buffer();
             }
-            // Preserve the existing selective CSR lookahead for short or
-            // otherwise coarse intervals. Never pull past an unmapped fine
-            // block (its candidates are retained until the next call).
+            // CSR lookahead must not pull past an unmapped fine block.
             const std::span<const RowRange> current(&plan->range, 1);
             if (!lookahead(plan->range)) return map_coarse(plan->range, current);
             const auto following = NextPlan(pull, classify, narrow, probe, admit, check, batch_size);
@@ -379,10 +372,8 @@ private:
                 // Coarse prefix proofs are independent of fine admission.
                 const auto width = narrowed.second - narrowed.first;
                 if (width < batch_size || !admit(narrowed)) {
-                    // No vector probe follows. A bounded Bloom rejection can
-                    // still avoid CSR mapping and the entire physical task.
-                    // Check only the missing conjuncts, never recheck prefix
-                    // statistics or enumerate a large range for this fallback.
+                    // Without a vector probe, check only the remaining Bloom
+                    // predicates over a bounded range.
                     if (!checked_bloom && width <= batch_size &&
                         classify(narrowed, VidMembershipProof::BLOOM) == VidMembershipMatch::NONE)
                         continue;
@@ -412,9 +403,7 @@ private:
                     return Plan{block, true};
                 }
                 position += std::min(stride, remaining.second - position);
-                // Sample the final window too, without overlapping a
-                // previously probed block. Dense prefixes are not evidence
-                // about sparse tails.
+                // Include the final non-overlapping probe window.
                 if (position == remaining.second && block.second < remaining.second)
                     position = std::max(block.second, remaining.second - batch_size);
                 GrowStride(batch_size);
