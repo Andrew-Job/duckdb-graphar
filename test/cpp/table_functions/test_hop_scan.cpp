@@ -1024,6 +1024,9 @@ TEST_CASE_METHOD(BasicGrapharFixture<FileTypeParquet>,
     // The logical BIGINT column is stored as INTEGER: its bounds cannot prove row-group rejection.
     check("SELECT narrow_value,label FROM " + edge_table + " ORDER BY narrow_value DESC,label LIMIT 10",
           "SELECT narrow_value,label FROM pruning_reference ORDER BY narrow_value DESC,label LIMIT 10");
+    query("SET async_threads=4");
+    query("SET read_ahead_depth=4");
+    query("SET disable_parquet_prefetching=false");
     // Tighten an optional bound after consuming the first selected row group
     // of the same physical file. Its middle group is then impossible, while
     // the suffix must survive with correctly aligned topology and properties.
@@ -1174,6 +1177,9 @@ TEST_CASE_METHOD(BasicGrapharFixture<FileTypeParquet>, "Hop selective ranges pre
         REQUIRE(diff->Collection().GetValue(0, 0).GetValue<int64_t>() == 0);
     }
     query("RESET enable_profiling");
+    query("SET async_threads=4");
+    query("SET read_ahead_depth=4");
+    query("SET disable_parquet_prefetching=false");
 
     // Candidate ranges within a single vector span cross gaps containing whole row groups.
     // Evaluate the traversal predicate on compact candidates, then align late string properties.
@@ -1273,6 +1279,60 @@ TEST_CASE_METHOD(BasicGrapharFixture<FileTypeParquet>, "Hop selective ranges pre
                             "SELECT count(*) FROM ((SELECT * FROM got EXCEPT ALL SELECT * FROM wanted) "
                             "UNION ALL (SELECT * FROM wanted EXCEPT ALL SELECT * FROM got))");
     REQUIRE(contiguous->Collection().GetValue(0, 0).GetValue<int64_t>() == 0);
+
+    // Exercise the same native cursor with and without a row-group window.
+    // These disjoint ranges include a partial first group and the short final group.
+    // Compare to the file's physical order, not the input edge enumeration.
+    auto physical = query("SELECT weight FROM read_parquet('" + fs_prefix + weight_path +
+                          "',file_row_number=true) ORDER BY file_row_number");
+    for (auto depth : {0, 4}) {
+        query("SET read_ahead_depth=" + std::to_string(depth));
+        conn.context->RunFunctionInTransaction([&] {
+            auto& context = *conn.context;
+            const auto functions = ParquetFunction(context);
+            REQUIRE(functions->depth == (depth ? 4 : 1));
+            auto file = std::make_shared<NativeParquetFile>(
+                context, functions, fs_prefix + weight_path, std::vector<std::string>{"weight"},
+                NativeParquetFile::Purpose::DATA, std::pmr::get_default_resource());
+            REQUIRE(file->row_groups.size() > 4);
+            ThreadContext thread(context);
+            ExecutionContext execution(context, thread, nullptr);
+            RowRanges ranges{
+                {1, weight_group_width}, {3 * weight_group_width, 4 * weight_group_width}, {count - 1, count}};
+            NativeParquetCursor cursor(execution, file, ranges, ranges.front().first);
+            DataChunk batch;
+            batch.Initialize(BufferAllocator::Get(context), cursor.types);
+            for (const auto& range : ranges) {
+                auto position = range.first;
+                while (position < range.second) {
+                    REQUIRE(cursor.Fetch(context, batch) == position);
+                    REQUIRE(batch.size() > 0);
+                    REQUIRE(batch.size() <= static_cast<idx_t>(range.second - position));
+                    for (idx_t row = 0; row < batch.size(); ++row) {
+                        REQUIRE(batch.GetValue(0, row) == physical->Collection().GetValue(0, position));
+                        REQUIRE(batch.GetValue(1, row).GetValue<int64_t>() == position);
+                        ++position;
+                    }
+                }
+            }
+            REQUIRE(cursor.Fetch(context, batch) == -1);
+            REQUIRE(cursor.Fetch(context, batch) == -1);
+
+            // Destruction before EOF must settle pending reads before releasing the reader.
+            NativeParquetCursor partial(execution, file, {}, 0);
+            batch.Destroy();
+            batch.Initialize(BufferAllocator::Get(context), partial.types);
+            REQUIRE(partial.Fetch(context, batch) == 0);
+        });
+        auto limited = query("SELECT weight,label FROM read_edges('" + path +
+                             "',src='Person',type='knows',dst='Person') WHERE weight % 17 = 0 LIMIT 1");
+        REQUIRE(limited->Collection().Count() == 1);
+        const auto value = limited->Collection().GetValue(0, 0).GetValue<int64_t>();
+        REQUIRE(value >= 0);
+        REQUIRE(value < count);
+        REQUIRE(value % 17 == 0);
+        REQUIRE(limited->Collection().GetValue(1, 0).ToString() == std::string(80, 'x') + std::to_string(value));
+    }
 }
 
 TEST_CASE_METHOD(BasicGrapharFixture<FileTypeParquet>, "CSR endpoints and degrees", "[read_edges][two_hop][degree]") {

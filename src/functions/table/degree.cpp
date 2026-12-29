@@ -53,7 +53,7 @@ struct DegreeScanState final : GlobalTableFunctionState {
     idx_t predicate_count = 0;
     std::optional<idx_t> vid_index;
     // nullopt: unused column; nullptr: Arrow; otherwise: native Parquet.
-    std::optional<shared_ptr<const TableFunction>> reader_functions[2];
+    std::optional<shared_ptr<const graphar_scan::NativeParquetFunctions>> reader_functions[2];
     std::vector<graphar_scan::NativeFilter> native_filters;
     unique_ptr<Expression> predicate;
     bool time_logging = false;
@@ -216,7 +216,7 @@ unique_ptr<GlobalTableFunctionState> Degree::InitGlobal(ClientContext& context, 
     const auto workers = context.db->NumberOfThreads();
     bool serial = workers <= 1;
     int64_t partition_size = 0;
-    shared_ptr<const TableFunction> parquet_function;
+    shared_ptr<const graphar_scan::NativeParquetFunctions> parquet_function;
     for (auto col : state->columns) {
         if ((col == 1 && bind.has_src) || (col == 2 && bind.has_dst)) {
             const auto adjacency =

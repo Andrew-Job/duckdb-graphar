@@ -298,8 +298,8 @@ public:
     idx_t next_vertex_index = 0;
     std::shared_ptr<const ChunkFrontier> excluded;
     std::vector<GroupProjection> groups;
-    shared_ptr<const TableFunction> parquet_function;
-    shared_ptr<const TableFunction> offset_function;
+    shared_ptr<const NativeParquetFunctions> parquet_function;
+    shared_ptr<const NativeParquetFunctions> offset_function;
     unique_ptr<Expression> predicate;
     unique_ptr<Expression> output_predicate;
     const bool output_pruning = true;

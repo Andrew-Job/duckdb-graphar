@@ -5,12 +5,16 @@
 #include <duckdb/catalog/catalog.hpp>
 #include <duckdb/catalog/catalog_entry/table_function_catalog_entry.hpp>
 #include <duckdb/common/exception.hpp>
+#include <duckdb/common/multi_file/multi_file_data.hpp>
 #include <duckdb/common/multi_file/table_function_multi_file.hpp>
 #include <duckdb/common/types/data_chunk.hpp>
 #include <duckdb/execution/execution_context.hpp>
 #include <duckdb/function/partition_stats.hpp>
 #include <duckdb/main/client_context.hpp>
 #include <duckdb/main/profiler/profiling_node.hpp>
+#include <duckdb/main/settings.hpp>
+#include <duckdb/parallel/scan_read_ahead.hpp>
+#include <duckdb/parallel/task_scheduler.hpp>
 #include <duckdb/parser/tableref/table_function_ref.hpp>
 #include <duckdb/planner/expression/bound_between_expression.hpp>
 #include <duckdb/planner/expression/bound_conjunction_expression.hpp>
@@ -30,26 +34,68 @@
 
 namespace duckdb::graphar_scan {
 
-// Bind one physical file in the executing query context.
-inline shared_ptr<const TableFunction> ParquetFunction(ClientContext& context) {
+// Resolve both native interfaces once per scan, before opening physical files.
+struct NativeParquetFunctions {
+    shared_ptr<const TableFunction> definition;
+    TableFunctionMultiFileSettings batches;
+    idx_t depth = 1;
+};
+
+inline shared_ptr<const NativeParquetFunctions> ParquetFunction(ClientContext& context) {
     const QualifiedName name("system", "main", "read_single_parquet_file");
     auto entry = Catalog::GetEntry<TableFunctionCatalogEntry>(context, name, OnEntryNotFound::RETURN_NULL);
     if (!entry) {
         Catalog::TryAutoLoad(context, "parquet");
         entry = Catalog::GetEntry<TableFunctionCatalogEntry>(context, name, OnEntryNotFound::THROW_EXCEPTION);
     }
-    return entry->functions.GetFunctionByArguments(context, {LogicalType::VARCHAR});
+    auto result = make_shared_ptr<NativeParquetFunctions>();
+    result->definition = entry->functions.GetFunctionByArguments(context, {LogicalType::VARCHAR});
+    const auto configured = Settings::Get<ReadAheadDepthSetting>(context);
+    auto& scheduler = TaskScheduler::GetScheduler(context);
+    const auto async_threads = scheduler.NumberOfAsyncThreads();
+    const auto threads = std::max<idx_t>(1, scheduler.NumberOfThreads());
+    if (!async_threads || configured == 0) return result;
+    Value disabled;
+    if (context.TryGetCurrentSetting(Identifier("disable_parquet_prefetching"), disabled) && !disabled.IsNull() &&
+        BooleanValue::Get(disabled))
+        return result;
+
+    // Distribute the native two-slots-per-async-worker open-window policy across
+    // execution workers. Explicit read_ahead_depth is an additional upper bound.
+    const auto slots = 2 * async_threads;
+    result->depth = slots / threads + (slots % threads != 0);
+    if (configured > 0) result->depth = std::min<idx_t>(result->depth, configured);
+    if (result->depth <= 1) return result;
+
+    // The pinned Parquet multi-file bind exposes the batch callbacks, without
+    // binding a physical file or linking to private Parquet extension symbols.
+    const QualifiedName multi_name("system", "main", "read_parquet");
+    entry = Catalog::GetEntry<TableFunctionCatalogEntry>(context, multi_name, OnEntryNotFound::THROW_EXCEPTION);
+    BoundTableFunction function(
+        entry->functions.GetFunctionByArguments(context, {LogicalType::LIST(LogicalType::VARCHAR)}));
+    vector<Value> inputs{Value::LIST(LogicalType::VARCHAR, {})};
+    named_argument_map_t named;
+    named.insert("allow_empty", Value::BOOLEAN(true));
+    vector<LogicalType> input_types, types;
+    vector<Identifier> input_names, names;
+    TableFunctionRef ref;
+    function.SetCallArguments(inputs, named);
+    TableFunctionBindInput input(inputs, named, input_types, input_names, nullptr, nullptr, function, ref);
+    auto bound = function.GetBindCallback()(context, input, types, names);
+    result->batches =
+        static_cast<const TableFunctionMultiFileWrapper&>(*bound->Cast<MultiFileBindData>().interface).settings;
+    return result;
 }
 
 class NativeParquetFile {
 public:
     enum class Purpose { DATA, CSR_SELECTIVE, CSR_SEQUENTIAL };
 
-    NativeParquetFile(ClientContext& context, const shared_ptr<const TableFunction>& definition,
+    NativeParquetFile(ClientContext& context, const shared_ptr<const NativeParquetFunctions>& functions,
                       const std::string& path, const std::vector<std::string>& projected_names, Purpose purpose,
                       std::pmr::memory_resource* memory, std::optional<int64_t> file_rows = std::nullopt,
                       bool need_geometry = true)
-        : function(definition), row_count(file_rows), row_groups(memory) {
+        : functions(functions), function(functions->definition), row_count(file_rows), row_groups(memory) {
         // The single-file bind accepts a literal path, not a glob.
         vector<Value> inputs{Value(path)};
         named_argument_map_t named;
@@ -169,6 +215,7 @@ public:
     // handoff of its initial scan reader. Subsequent scans reuse the bound metadata;
     // each has independent global/local state. Partition statistics borrow the
     // metadata reader, not the transferred scan reader, and outlive all cursors.
+    const shared_ptr<const NativeParquetFunctions> functions;
     BoundTableFunction function;
     unique_ptr<FunctionData> bind_data;
     vector<column_t> columns;
@@ -188,7 +235,7 @@ public:
     NativeParquetCursor(ExecutionContext& execution, std::shared_ptr<NativeParquetFile> file,
                         std::span<const RowRange> ranges, int64_t start, bool forward_pruning = false,
                         const std::vector<idx_t>* projection = nullptr)
-        : file(std::move(file)) {
+        : file(std::move(file)), execution(execution) {
         auto& context = execution.client;
         vector<column_t> columns;
         if (projection) {
@@ -318,6 +365,14 @@ public:
         init.multi_file_input = &file_input;
         global = this->file->function.init_global(context, init);
         local = this->file->function.init_local(execution, init, global.get());
+        const auto depth = std::min(this->file->functions->depth, planned_groups.value_or(global->MaxThreads()));
+        if (depth > 1) {
+            // Only this cursor's physical selection is queued. A changing forward
+            // bound applies to future batches; queued reads remain bounded by the native governor.
+            read_ahead = make_uniq<ScanReadAhead>(context, depth, make_uniq<ManagedAsyncMemoryGovernor>(context));
+            TableFunctionInput input(this->file->bind_data.get(), nullptr, global.get());
+            this->file->functions->batches.prepare_read_ahead(context, input);
+        }
     }
 
     void SkipRejectedGroups(ClientContext& context, const RowRanges& ranges, int64_t decoded_end, int64_t position) {
@@ -330,12 +385,51 @@ public:
 
     int64_t Fetch(ClientContext& context, DataChunk& output) {
         output.Reset();
-        TableFunctionInput input(file->bind_data.get(), local.get(), global.get());
-        input.results_execution_mode = AsyncResultsExecutionMode::SYNCHRONOUS;
-        file->function.function(context, input, output);
+        if (exhausted) return -1;
+        const auto& settings = file->functions->batches;
+        while (true) {
+            if (!read_ahead || batch_active) {
+                TableFunctionInput input(file->bind_data.get(), local.get(), global.get());
+                file->function.function(context, input, output);
+                if (output.size() || !read_ahead) break;
+                settings.finish_batch(context, input);
+                batch_active = false;
+            }
+            context.InterruptCheck();
+            TableFunctionInput input(file->bind_data.get(), nullptr, global.get());
+            unique_ptr<ScanReadAheadJob> job;
+            auto produce = [&](vector<unique_ptr<AsyncTask>>& tasks) -> unique_ptr<ScanReadAheadJob> {
+                auto next = make_uniq<BatchJob>();
+                // Recycle the completed state, or create an empty native local state.
+                next->local = std::move(local);
+                if (!next->local) {
+                    TableFunctionInitInput init(file->bind_data.get(), vector<column_t>{}, {}, nullptr);
+                    next->local = file->function.init_local(execution, init, global.get());
+                }
+                TableFunctionInput batch(file->bind_data.get(), next->local.get(), global.get());
+                if (!settings.claim_batch(context, batch)) return nullptr;
+                settings.prepare_batch(context, batch);
+                auto io = settings.schedule_io(context, batch);
+                if (io.HasTasks()) tasks = io.ExtractAsyncTasks();
+                next->batch_index = next_batch++;
+                return next;
+            };
+            // The synchronous caller waits for the head job; pending I/O can run inline.
+            if (read_ahead->AcquireJob(context, input, produce, job) == ScanReadAheadAcquire::EXHAUSTED) {
+                read_ahead.reset();
+                local.reset();
+                exhausted = true;
+                return -1;
+            }
+            local = std::move(static_cast<BatchJob&>(*job).local);
+            batch_active = true;
+        }
         // A graph group cursor represents a contiguous run in a physical file. Only physical
         // row/row-group predicates are passed down; arbitrary property filters are evaluated above.
-        if (!output.size()) return -1;
+        if (!output.size()) {
+            exhausted = true;
+            return -1;
+        }
         const auto first = BigIntValue::Get(output.GetValue(data_columns, 0));
         const auto last = BigIntValue::Get(output.GetValue(data_columns, output.size() - 1));
         if (first < 0 || last < first || static_cast<uint64_t>(last - first) != output.size() - 1) {
@@ -365,12 +459,23 @@ public:
     vector<LogicalType> types;
 
 private:
+    struct BatchState {
+        unique_ptr<LocalTableFunctionState> local;
+    };
+    using BatchJob = ScanReadAheadJobWrapper<BatchState>;
+
+    ExecutionContext& execution;
     idx_t data_columns = 0;
     shared_ptr<DynamicFilterData> forward_floor;
     std::optional<idx_t> planned_groups;
     idx_t reported_groups = 0;
     unique_ptr<GlobalTableFunctionState> global;
     unique_ptr<LocalTableFunctionState> local;
+    idx_t next_batch = 0;
+    bool batch_active = false;
+    bool exhausted = false;
+    // Cancel and drain queued batches before destroying the native reader.
+    unique_ptr<ScanReadAhead> read_ahead;
 };
 
 struct ScanTask : ChunkTask {

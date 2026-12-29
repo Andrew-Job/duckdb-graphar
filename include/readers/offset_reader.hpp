@@ -82,7 +82,8 @@ private:
 // A producer can resume on another worker, so it owns its native reader execution context.
 class NativeCsrOffsetChunk {
 public:
-    NativeCsrOffsetChunk(ClientContext& context, const shared_ptr<const TableFunction>& definition,
+    NativeCsrOffsetChunk(ClientContext& context,
+                         const shared_ptr<const graphar_scan::NativeParquetFunctions>& definition,
                          const std::string& path, bool sequential, std::pmr::memory_resource* memory)
         : thread(context),
           execution(context, thread, nullptr),
@@ -243,7 +244,8 @@ private:
 class OffsetReader {
 public:
     OffsetReader(const std::shared_ptr<graphar::EdgeInfo>& edge_info, const std::string& prefix,
-                 graphar::AdjListType adj_list_type, shared_ptr<const TableFunction> parquet_function,
+                 graphar::AdjListType adj_list_type,
+                 shared_ptr<const graphar_scan::NativeParquetFunctions> parquet_function,
                  std::pmr::memory_resource* memory)
         : edge_info(edge_info),
           adj_list_type(adj_list_type),
@@ -271,9 +273,9 @@ public:
     }
 
     // Resolve the backend before workers start. A native function may be shared with data readers.
-    static shared_ptr<const TableFunction> ResolveNativeFunction(
+    static shared_ptr<const graphar_scan::NativeParquetFunctions> ResolveNativeFunction(
         ClientContext& context, graphar::FileType file_type,
-        const shared_ptr<const TableFunction>& existing = nullptr) {
+        const shared_ptr<const graphar_scan::NativeParquetFunctions>& existing = nullptr) {
         if (file_type != graphar::FileType::PARQUET || !GraphArSettings::use_duck_reader(context, true)) {
             return nullptr;
         }
@@ -336,7 +338,7 @@ private:
     std::string prefix;
     std::pmr::memory_resource* memory;
     std::optional<PlanningCsrOffsetChunk> current_offsets;
-    const shared_ptr<const TableFunction> parquet_function;
+    const shared_ptr<const graphar_scan::NativeParquetFunctions> parquet_function;
 
     std::shared_ptr<graphar::FileSystem> fs;
     std::string out_prefix;
