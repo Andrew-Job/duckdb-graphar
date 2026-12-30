@@ -1185,7 +1185,103 @@ static void CheckRuntimeMembership() {
     std::cout << "4000 runtime membership / CSR physical task comparisons and targeted work bounds passed\n";
 }
 
+// Exercise variable-size output reservations on the real publication path.
+static void CheckOutputBatchIntervals() {
+    constexpr int64_t batch = 122880;
+    constexpr int64_t min_batch = batch - 2048 + 1;
+    auto* memory = std::pmr::get_default_resource();
+    for (bool split : {false, true}) {
+        PartitionScanQueue<ChunkTask, PhysicalPartition, SynchronousPartitionWait, min_batch> queue(
+            split ? 1 : 4, 3 * batch + 17, 4, split, memory);
+        std::mutex result_lock;
+        std::map<uint64_t, ChunkTask> tasks;
+        auto worker = [&] {
+            ChunkTask task;
+            uint64_t id;
+            while (queue.Next(
+                       [&](int64_t chunk) {
+                           return split ? 3 * batch + 17 : chunk == 0 ? 0 : (chunk - 1) * batch + 17;
+                       },
+                       [&](ChunkTask physical, uint64_t workers) {
+                           return SplitOrKeep(
+                               physical,
+                               {{0, batch + 7}, {batch + 7, 2 * batch + 11}, {2 * batch + 11, 3 * batch + 17}},
+                               workers);
+                       },
+                       task, id, [] {}) == PartitionAcquireResult::READY) {
+                std::lock_guard<std::mutex> guard(result_lock);
+                CHECK(tasks.emplace(id, std::move(task)).second);
+            }
+        };
+        std::thread a(worker), b(worker), c(worker), d(worker);
+        a.join();
+        b.join();
+        c.join();
+        d.join();
+        CHECK(tasks.size() == 3);
+        uint64_t next_id = 0;
+        int64_t total = 0, expected_partition = 1;
+        for (const auto& [id, task] : tasks) {
+            const auto span = task.ranges.back().second - task.ranges.front().first;
+            CHECK(id == next_id);
+            next_id += 1 + (span - 1) / min_batch;
+            if (split) {
+                CHECK(task.vertex_chunk == 0 && task.ranges.front().first == total);
+            } else {
+                CHECK(task.vertex_chunk == expected_partition++ && task.ranges.front().first == 0);
+            }
+            total += span;
+        }
+        CHECK(total == (split ? 3 * batch + 17 : 3 * batch + 51));
+    }
+    // Two batches of minimum size and a final row can occupy fewer rows
+    // than two target-sized batches. Reserve all three IDs before publishing
+    // the next physical task.
+    PartitionScanQueue<ChunkTask, PhysicalPartition, SynchronousPartitionWait, min_batch> boundary(2, 2 * min_batch + 1,
+                                                                                                   1, false, memory);
+    {
+        ChunkTask task;
+        uint64_t id;
+        auto count = [](int64_t) { return 2 * min_batch + 1; };
+        auto keep = [](ChunkTask t, uint64_t) { return std::vector<ChunkTask>{std::move(t)}; };
+        CHECK(boundary.Next(count, keep, task, id, [] {}) == PartitionAcquireResult::READY);
+        CHECK(id == 0);
+        CHECK(boundary.Next(count, keep, task, id, [] {}) == PartitionAcquireResult::READY);
+        CHECK(id == 3);
+        CHECK(boundary.Next(count, keep, task, id, [] {}) == PartitionAcquireResult::EXHAUSTED);
+    }
+    // A non-COPY consumer keeps one index per physical task, even when
+    // the physical spans could reserve several output batches for COPY.
+    PartitionScanQueue<ChunkTask, PhysicalPartition, SynchronousPartitionWait, min_batch> physical_only(
+        4, 2 * min_batch + 1, 1, false, memory);
+    {
+        ChunkTask task;
+        uint64_t id;
+        auto count = [](int64_t) { return 2 * min_batch + 1; };
+        auto keep = [](ChunkTask t, uint64_t) { return std::vector<ChunkTask>{std::move(t)}; };
+        for (uint64_t expected = 0; expected < 4; ++expected) {
+            CHECK(physical_only.Next(count, keep, task, id, [] {}, nullptr, false) == PartitionAcquireResult::READY);
+            CHECK(id == expected);
+        }
+        CHECK(physical_only.Next(count, keep, task, id, [] {}, nullptr, false) == PartitionAcquireResult::EXHAUSTED);
+    }
+    // Logical tasks may be much wider than a physical file. Reservation must
+    // neither depend on a fixed stride nor overflow a signed ceil division.
+    PartitionScanQueue<ChunkTask, PhysicalPartition, SynchronousPartitionWait, min_batch> large(
+        1, std::numeric_limits<int64_t>::max(), 1, false, memory);
+    ChunkTask task;
+    uint64_t id;
+    auto unsplit = [](ChunkTask t, uint64_t) { return std::vector<ChunkTask>{std::move(t)}; };
+    CHECK(large.Next([](int64_t) { return std::numeric_limits<int64_t>::max(); }, unsplit, task, id, [] {}) ==
+          PartitionAcquireResult::READY);
+    CHECK(id == 0 && task.ranges.back().second == std::numeric_limits<int64_t>::max());
+    CHECK(large.Next([](int64_t) { return std::numeric_limits<int64_t>::max(); }, unsplit, task, id, [] {}) ==
+          PartitionAcquireResult::EXHAUSTED);
+    std::cout << "Ordered output batch intervals passed (split, unsplit, logical)\n";
+}
+
 int main() {
+    CheckOutputBatchIntervals();
     CheckRuntimeMembership();
     CheckPlanningMemory();
     CheckQueueParking();

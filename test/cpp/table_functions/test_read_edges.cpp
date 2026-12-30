@@ -2,16 +2,22 @@
 
 #include "functions/table/read_edges.hpp"
 #include "functions/table/read_vertices.hpp"
+#include "readers/edge_table_scan.hpp"
 #include "storage/graphar_catalog.hpp"
 #include "storage/graphar_schema_entry.hpp"
 #include "table_functions_fixture.hpp"
 #include "utils/func.hpp"
 
 #include <duckdb/catalog/entry_lookup_info.hpp>
+#include <duckdb/common/vector_size.hpp>
 #include <duckdb/execution/execution_context.hpp>
+#include <duckdb/execution/partition_info.hpp>
 #include <duckdb/main/extension_helper.hpp>
 #include <duckdb/parallel/thread_context.hpp>
+#include <duckdb/planner/filter/expression_filter.hpp>
+#include <duckdb/planner/table_filter_set.hpp>
 #include <duckdb/storage/statistics/node_statistics.hpp>
+#include <duckdb/storage/storage_info.hpp>
 
 #include <algorithm>
 #include <array>
@@ -190,6 +196,69 @@ TEST_CASE_METHOD(BasicGrapharFixture<FileTypeParquet>, "ReadEdges scans each sin
             }
         }
     }
+}
+
+// Exercise a borrowed, noncontiguous selection at a nonzero file offset.
+TEST_CASE_METHOD(BasicGrapharFixture<FileTypeParquet>, "Arrow edge property reads preserve window-relative selections",
+                 "[read_edges][arrow]") {
+    using namespace duckdb::graphar_scan;
+    std::vector<VertexData> vertices;
+    std::vector<EdgeData> edges;
+    constexpr int64_t rows = 12;
+    for (int64_t i = 0; i < rows; ++i) {
+        vertices.emplace_back(i, std::unordered_map<std::string, PropertyValue>{{"id", i}});
+        edges.emplace_back(i, i,
+                           std::unordered_map<std::string, PropertyValue>{
+                               {"weight", i * 10}, {"label", "selected_edge_label_" + std::to_string(i)}});
+    }
+    EdgesSchema schema("Person", "knows", "Person", rows, true,
+                       {{"weight", "int64", false, false}, {"label", "string", false, false}}, edges, rows);
+    schema.adjacency_types = {AdjListType::ordered_by_source};
+    const auto folder =
+        CreateTestGraph("arrow_selection", {{"Person", rows, {{"id", "int64", false, true}}, vertices}}, {schema});
+    (void)ExtensionHelper::LoadExtension(db, "duckdb_graphar");
+    conn.Query("SET graphar_internal_reader_type='arrow'")->ThrowIfError();
+    const auto loaded = graphar::GraphInfo::Load(folder + "/arrow_selection.graph.yaml");
+    REQUIRE_FALSE(loaded.has_error());
+    const auto graph = loaded.value();
+    const auto edge = graph->GetEdgeInfo("Person", "knows", "Person");
+    conn.context->RunFunctionInTransaction([&] {
+        auto& context = *conn.context;
+        ScanSpec spec(std::make_shared<ScanMemoryResource>(context));
+        spec.output_columns = {2, 3};
+        const vector<LogicalType> types{LogicalType::BIGINT, LogicalType::BIGINT, LogicalType::BIGINT,
+                                        LogicalType::VARCHAR};
+        const vector<std::string> names{SRC_GID_COLUMN, DST_GID_COLUMN, "weight", "label"};
+        GraphScanLayout layout(context, edge, graph->GetPrefix(), AdjListType::ordered_by_source, types, names, spec,
+                               false);
+        REQUIRE(layout.groups.size() == 1);
+        REQUIRE_FALSE(layout.groups[0].use_duck);
+        ThreadContext thread(context);
+        ExecutionContext execution(context, thread, nullptr);
+        ScanTask task(ChunkTask{0, 0, RowRanges({{0, rows}}, layout.memory.get()), rows});
+        std::unique_ptr<Connection> connection;
+        std::shared_ptr<graphar::FileSystem> filesystem;
+        std::string prefix;
+        GroupCursor cursor(execution, layout, layout.groups[0], task, 0, 2, connection, filesystem, prefix, false);
+        DataChunk output;
+        output.Initialize(context, layout.scan_types);
+        SelectionVector selection(3);
+        for (int64_t position : {2, 7}) {
+            selection.set_index(0, 0);
+            selection.set_index(1, 2);
+            selection.set_index(2, 4);
+            output.Reset();
+            cursor.Read(context, output, position, 5, &selection, 3);
+            output.SetChildCardinality(3);
+            // Reuse selection scratch before consuming the returned values.
+            for (idx_t i = 0; i < 3; ++i) selection.set_index(i, 1);
+            for (idx_t i = 0; i < 3; ++i) {
+                const auto row = position + 2 * static_cast<int64_t>(i);
+                REQUIRE(output.GetValue(0, i).GetValue<int64_t>() == row * 10);
+                REQUIRE(output.GetValue(1, i).GetValue<std::string>() == "selected_edge_label_" + std::to_string(row));
+            }
+        }
+    });
 }
 
 TEST_CASE ("Declared edge totals supply estimates without count files", "[read_edges][metadata]") {
@@ -588,4 +657,187 @@ TEST_CASE_METHOD(BasicGrapharFixture<FileTypeParquet>, "Generated endpoint stati
         REQUIRE(NumericStats::Max(*stats).GetValue<int64_t>() == 0);
         REQUIRE(stats->GetDistinctCount() == 1);
     });
+}
+
+// Ordered output batches must be smaller than a physical GraphAr file without
+// changing row order, including for the shared vertex scan implementation.
+TEST_CASE_METHOD(BasicGrapharFixture<FileTypeParquet>, "Ordered graph scans subdivide output batches",
+                 "[read_edges][read_vertices][copy]") {
+    constexpr int64_t batch = DEFAULT_ROW_GROUP_SIZE;
+    constexpr int64_t partition_rows = 2 * batch;
+    constexpr idx_t second_partition = 1 + (partition_rows - 1) / (batch - STANDARD_VECTOR_SIZE + 1);
+    constexpr int64_t n = 2 * partition_rows;
+    std::vector<VertexData> vertices;
+    std::vector<EdgeData> edges;
+    vertices.reserve(n);
+    edges.reserve(n);
+    for (int64_t vid = 0; vid < n; ++vid) {
+        vertices.emplace_back(vid, std::unordered_map<std::string, PropertyValue>{{"id", vid}});
+        edges.emplace_back(vid, (vid + 1) % n, std::unordered_map<std::string, PropertyValue>{{"weight", vid}});
+    }
+    EdgesSchema schema("Person", "knows", "Person", partition_rows, true, {{"weight", "int64", false, false}},
+                       std::move(edges), n);
+    schema.adjacency_types = {AdjListType::ordered_by_source};
+    const auto folder = CreateTestGraph(
+        "output_batches", {{"Person", partition_rows, {{"id", "int64", false, true}}, std::move(vertices)}},
+        {std::move(schema)});
+    const auto path = folder + "/output_batches.graph.yaml";
+    (void)ExtensionHelper::LoadExtension(db, "duckdb_graphar");
+    (void)ExtensionHelper::LoadExtension(db, "parquet");
+    auto query = [&](const std::string& sql) {
+        INFO(sql);
+        auto result = conn.Query(sql);
+        result->ThrowIfError();
+        return result;
+    };
+    query("SET preserve_insertion_order=true");
+    for (const std::string mode : {"duckdb", "arrow"}) {
+        CAPTURE(mode);
+        query("SET graphar_internal_reader_type='" + mode + "'");
+        query("SET threads=1");
+        for (bool edge : {true, false}) {
+            CAPTURE(edge);
+            auto fun = edge ? ReadEdges::GetFunction() : ReadVertices::GetFunction();
+            vector<Value> inputs{Value(path)};
+            named_parameter_map_t params{{"type", Value(edge ? "knows" : "Person")}};
+            if (edge) {
+                params.emplace("src", Value("Person"));
+                params.emplace("dst", Value("Person"));
+            }
+            vector<LogicalType> input_types, types;
+            vector<Identifier> names;
+            MockTableFunctionBindInput bind_input(inputs, params, input_types);
+            conn.BeginTransaction();
+            auto bind = fun.bind(*conn.context, bind_input.bind_input, types, names);
+            vector<column_t> columns;
+            for (idx_t i = 0; i < types.size(); ++i) columns.push_back(i);
+            for (bool filtered : {false, true}) {
+                CAPTURE(filtered);
+                TableFilterSet filters;
+                if (filtered) {
+                    // Exclude the first property value to exercise the batch size boundary
+                    // with a partial vector.
+                    filters.PushFilter(
+                        ProjectionIndex(edge ? 2 : 1),
+                        ExpressionFilter::CreateComparisonFilter(ExpressionType::COMPARE_NOTEQUAL, Value::BIGINT(0)));
+                }
+                TableFunctionInitInput init(bind.get(), columns, {}, filtered ? &filters : nullptr);
+                for (bool copy_batches : {false, true}) {
+                    CAPTURE(copy_batches);
+                    auto global = fun.init_global(*conn.context, init);
+                    ThreadContext thread(*conn.context);
+                    ExecutionContext execution(*conn.context, thread, nullptr);
+                    // Direct callback invocation has no pipeline. In that case
+                    // normal initialization must retain the physical batch IDs.
+                    // Exercise the same scan/queue path with COPY subdivision
+                    // explicitly selected as well; real SQL below uses the sink.
+                    unique_ptr<LocalTableFunctionState> local;
+                    if (copy_batches) {
+                        auto& layout = edge ? static_cast<graphar_scan::GraphScanLayout&>(
+                                                  global->Cast<graphar_scan::EdgeTableScanGlobal>())
+                                            : static_cast<graphar_scan::GraphScanLayout&>(
+                                                  global->Cast<graphar_scan::VertexTableScanGlobal>());
+                        local = make_uniq<graphar_scan::GraphScanLocal>(execution, layout, std::nullopt, true);
+                    } else {
+                        local = fun.init_local(execution, init, global.get());
+                    }
+                    TableFunctionInput input(bind.get(), local.get(), global.get());
+                    const auto partition_info = OperatorPartitionInfo::BatchIndex(DEFAULT_ROW_GROUP_SIZE);
+                    TableFunctionGetPartitionInput partition(bind.get(), local.get(), global.get(), partition_info);
+                    DataChunk output;
+                    output.Initialize(*conn.context, types);
+                    std::vector<std::pair<idx_t, idx_t>> batches;
+                    for (;;) {
+                        output.Reset();
+                        fun.function(*conn.context, input, output);
+                        if (!output.size()) break;
+                        const auto index = fun.get_partition_data(*conn.context, partition).batch_index;
+                        if (batches.empty() || batches.back().first != index) {
+                            if (!batches.empty()) REQUIRE(index > batches.back().first);
+                            batches.emplace_back(index, 0);
+                        }
+                        batches.back().second += output.size();
+                    }
+                    const auto first_rows = static_cast<idx_t>(partition_rows - (filtered ? 1 : 0));
+                    if (copy_batches) {
+                        const std::vector<std::pair<idx_t, idx_t>> expected = {
+                            {0, static_cast<idx_t>(batch - (filtered ? 1 : 0))},
+                            {1, batch},
+                            {second_partition, batch},
+                            {second_partition + 1, batch}};
+                        REQUIRE(batches == expected);
+                    } else {
+                        const std::vector<std::pair<idx_t, idx_t>> expected = {{0, first_rows}, {1, partition_rows}};
+                        REQUIRE(batches == expected);
+                    }
+                    local.reset();
+                    global.reset();
+                }
+            }
+            conn.Commit();
+        }
+        query("SET threads=4");
+        for (bool edge : {true, false}) {
+            const std::string vid = edge ? "_graphArSrcIndex" : "_graphArVertexIndex";
+            const auto from = edge ? "read_edges('" + path + "',src='Person',dst='Person',type='knows')"
+                                   : "read_vertices('" + path + "',type='Person')";
+            const std::string values =
+                edge ? "i AS _graphArSrcIndex, (i+1)%" + std::to_string(n) + " AS _graphArDstIndex, i AS weight"
+                     : "i AS _graphArVertexIndex, i AS id";
+            for (const std::string format : {"parquet", "csv"}) {
+                // The same ordered batch sink is used for both formats.
+                // Cover CSV for edges; vertex policy is already covered by Parquet.
+                if (format == "csv" && !edge) continue;
+                for (bool filtered : {false, true}) {
+                    const auto out =
+                        folder + "/" + mode + (edge ? "_edge" : "_vertex") + (filtered ? "_filtered." : ".") + format;
+                    const auto where = filtered ? " WHERE " + vid + "%3<>0" : "";
+                    query("COPY (SELECT * FROM " + from + where + ") TO '" + out + "' (FORMAT " + format +
+                          (format == "csv" ? ", HEADER true)" : ")"));
+                    const auto reader =
+                        format == "csv"
+                            ? "read_csv('" + out +
+                                  "', header=true, columns={"
+                                  "'_graphArSrcIndex':'BIGINT','_graphArDstIndex':'BIGINT','weight':'BIGINT'})"
+                            : "read_parquet('" + out + "')";
+                    // Row numbers make the comparison order-sensitive, not just a multiset check.
+                    auto result = query("WITH got AS (SELECT *, row_number() OVER () AS rn FROM " + reader +
+                                        "), wanted AS (SELECT " + values + ", row_number() OVER () AS rn FROM range(" +
+                                        std::to_string(n) + ") t(i)" + (filtered ? " WHERE i%3<>0" : "") +
+                                        ") SELECT count(*) FROM ((SELECT * FROM got EXCEPT ALL SELECT * FROM wanted) "
+                                        "UNION ALL (SELECT * FROM wanted EXCEPT ALL SELECT * FROM got))");
+                    REQUIRE(result->Collection().GetValue(0, 0).GetValue<int64_t>() == 0);
+                }
+            }
+            // Two workers and two partitions keep the physical files unsplit.
+            // Every physical task in these cases emits more than one row group
+            // (except the unfiltered case, which emits exactly two). Retain
+            // those task boundaries for table writes instead of subdividing
+            // them into sub-row-group collections.
+            query("SET threads=2");
+            const std::string property = edge ? "weight" : "id";
+            const std::pair<std::string, std::string> predicates[] = {
+                {"", ""}, {" WHERE " + property + "<>0", " WHERE i<>0"}, {" WHERE " + vid + "%3<>0", " WHERE i%3<>0"}};
+            for (const auto& [where, reference_where] : predicates) {
+                CAPTURE(where);
+                const auto select = "SELECT * FROM " + from + where;
+                query("CREATE TEMP TABLE batch_ctas AS " + select);
+                query("CREATE TEMP TABLE batch_insert AS SELECT * FROM batch_ctas LIMIT 0");
+                query("INSERT INTO batch_insert " + select);
+                for (const std::string table : {"batch_ctas", "batch_insert"}) {
+                    auto result = query("WITH wanted AS (SELECT " + values + " FROM range(" + std::to_string(n) +
+                                        ") t(i)" + reference_where + ") SELECT count(*) FROM ((SELECT * FROM " + table +
+                                        " EXCEPT ALL SELECT * FROM wanted) UNION ALL (SELECT * FROM wanted "
+                                        "EXCEPT ALL SELECT * FROM " +
+                                        table + "))");
+                    REQUIRE(result->Collection().GetValue(0, 0).GetValue<int64_t>() == 0);
+                    auto groups =
+                        query("SELECT count(DISTINCT row_group_id) FROM pragma_storage_info('" + table + "')");
+                    REQUIRE(groups->Collection().GetValue(0, 0).GetValue<int64_t>() <= n / batch);
+                    query("DROP TABLE " + table);
+                }
+            }
+            query("SET threads=4");
+        }
+    }
 }

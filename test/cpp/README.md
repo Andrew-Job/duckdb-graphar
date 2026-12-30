@@ -2,13 +2,13 @@
 
 This directory holds the extension's [Catch2](https://github.com/catchorg/Catch2) tests.
 `unittest_graphar` covers graph operations and attached catalogs;
-`unittest_product_usage_analytics` covers analytics output. The standalone
+`unittest_product_usage_analytics` covers analytics. The standalone
 CSR/range and frontier suites live under `test/standalone/`.
 
 - `table_functions/` — tests for the read_vertices / read_edges / hop /
   shortest_path table functions.
 - `storage/` — tests for the graphar schema / storage layer.
-- `analytics/` — analytics output tests.
+- `analytics/` — analytics tests.
 - `fixture/` — shared helpers that generate temporary GraphAr graphs
   (CSV / Parquet) used by the tests.
 

@@ -46,10 +46,18 @@ inline virtual_column_map_t ScanVirtualColumns(ClientContext&, optional_ptr<Func
     return {{COLUMN_IDENTIFIER_EMPTY, TableColumn(Identifier(""), LogicalType::BOOLEAN)}};
 }
 
+inline bool IsSafeForRejection(const Expression& expression) {
+    return !expression.IsVolatile() && !expression.CanThrow();
+}
+
+inline bool IsSafePredicate(const Expression& expression) {
+    return IsSafeForRejection(expression) && expression.IsConsistent();
+}
+
 // DuckDB decides which expressions can be converted to table filters. Keep
 // throwing or inconsistent expressions in its own filter operator.
 inline bool ScanPushdownExpression(ClientContext&, const LogicalGet&, Expression& expression) {
-    return !expression.IsVolatile() && !expression.CanThrow() && expression.IsConsistent();
+    return IsSafePredicate(expression);
 }
 
 struct NativeFilter {
@@ -93,20 +101,8 @@ struct VidConstraint {
 inline VidConstraint VidComparison(const Value& constant, ExpressionType comparison,
                                    std::pmr::memory_resource* memory) {
     if (constant.type() != LogicalType::BIGINT) return {VidRanges::Full(memory), false};
-    const auto value = constant.IsNull() ? int64_t{0} : BigIntValue::Get(constant);
-    if (constant.IsNull()) {
-        switch (comparison) {
-            case ExpressionType::COMPARE_EQUAL:
-            case ExpressionType::COMPARE_NOTEQUAL:
-            case ExpressionType::COMPARE_LESSTHAN:
-            case ExpressionType::COMPARE_LESSTHANOREQUALTO:
-            case ExpressionType::COMPARE_GREATERTHAN:
-            case ExpressionType::COMPARE_GREATERTHANOREQUALTO:
-                return {VidRanges(RowRanges(memory)), true};
-            default:
-                return {VidRanges::Full(memory), false};
-        }
-    }
+    if (constant.IsNull()) return {VidRanges(RowRanges(memory)), true};
+    const auto value = BigIntValue::Get(constant);
     const auto next = value == VidRanges::limit ? value : value + 1;
     switch (comparison) {
         case ExpressionType::COMPARE_EQUAL:
@@ -278,8 +274,7 @@ inline bool StablePredicateShape(const Expression& expression) {
 }
 
 inline bool StablePredicate(const Expression& expression) {
-    return StablePredicateShape(expression) && !expression.IsVolatile() && !expression.CanThrow() &&
-           expression.IsConsistent();
+    return StablePredicateShape(expression) && IsSafePredicate(expression);
 }
 
 // Only published membership filters in conjunctive positions can prune VIDs.
@@ -334,15 +329,13 @@ public:
             }
         }
     }
-    bool Empty() const { return filters.empty(); }
 
-    FilterPropagateResult CheckRange(ClientContext& context, int64_t lo, int64_t hi,
-                                     VidMembershipProof proof = VidMembershipProof::ALL) const {
+    VidMembershipMatch Classify(ClientContext& context, int64_t lo, int64_t hi,
+                                VidMembershipProof proof = VidMembershipProof::ALL) const {
         const auto first = proof == VidMembershipProof::BLOOM ? prefix_count : idx_t{0};
         const auto end = proof == VidMembershipProof::PREFIX ? prefix_count : filters.size();
         // A proof for only a subset of conjuncts cannot establish ALL.
-        auto result = first == 0 && end == filters.size() ? FilterPropagateResult::FILTER_ALWAYS_TRUE
-                                                          : FilterPropagateResult::NO_PRUNING_POSSIBLE;
+        auto result = first == 0 && end == filters.size() ? VidMembershipMatch::ALL : VidMembershipMatch::UNKNOWN;
         if (first == end) return result;
         auto stats = NumericStats::CreateUnknown(LogicalType::BIGINT);
         stats.Set(StatsInfo::CANNOT_HAVE_NULL_VALUES);
@@ -352,20 +345,12 @@ public:
             const auto check = filters[i]->CheckStatistics(context, stats);
             if (check == FilterPropagateResult::FILTER_ALWAYS_FALSE ||
                 check == FilterPropagateResult::FILTER_FALSE_OR_NULL)
-                return FilterPropagateResult::FILTER_ALWAYS_FALSE;
+                return VidMembershipMatch::NONE;
             if (check != FilterPropagateResult::FILTER_ALWAYS_TRUE &&
                 check != FilterPropagateResult::FILTER_TRUE_OR_NULL)
-                result = FilterPropagateResult::NO_PRUNING_POSSIBLE;
+                result = VidMembershipMatch::UNKNOWN;
         }
         return result;
-    }
-
-    VidMembershipMatch Classify(ClientContext& context, int64_t lo, int64_t hi,
-                                VidMembershipProof proof = VidMembershipProof::ALL) const {
-        const auto result = CheckRange(context, lo, hi, proof);
-        if (result == FilterPropagateResult::FILTER_ALWAYS_FALSE) return VidMembershipMatch::NONE;
-        if (result == FilterPropagateResult::FILTER_ALWAYS_TRUE) return VidMembershipMatch::ALL;
-        return VidMembershipMatch::UNKNOWN;
     }
 
     // Only continue subdividing while a half can be ruled out. This can
@@ -545,8 +530,16 @@ struct ScanSpec {
     bool traversal_safe = true;
 };
 
+inline void AppendConjunct(unique_ptr<Expression>& target, unique_ptr<Expression> term) {
+    if (!target)
+        target = std::move(term);
+    else
+        target =
+            make_uniq<BoundConjunctionExpression>(ExpressionType::CONJUNCTION_AND, std::move(target), std::move(term));
+}
+
 inline ScanSpec BuildScanSpec(ClientContext& context, const TableFunctionInitInput& input, idx_t endpoint_count,
-                              std::shared_ptr<ScanMemoryResource> memory = nullptr, bool statistics_proofs = true,
+                              std::shared_ptr<ScanMemoryResource> memory = nullptr,
                               std::optional<column_t> vid_anchor = std::nullopt) {
     ScanSpec spec(memory ? std::move(memory) : std::make_shared<ScanMemoryResource>(context));
     if (input.projection_ids.empty()) {
@@ -566,7 +559,7 @@ inline ScanSpec BuildScanSpec(ClientContext& context, const TableFunctionInitInp
                 spec.domains[col].Intersect(std::move(constraint.domain));
                 CollectVidMembership(*filter.expr, spec.membership[col]);
             }
-            const bool stable = (statistics_proofs || exact) && StablePredicate(*filter.expr);
+            const bool stable = StablePredicate(*filter.expr);
             spec.native_filters.push_back({pos, &filter, exact && stable, false, stable, {}});
         }
         for (const auto& entry : input.filters->GetMultiColumnFilters()) {
@@ -577,12 +570,7 @@ inline ScanSpec BuildScanSpec(ClientContext& context, const TableFunctionInitInp
                     const auto column = input.column_ids[filter.column_indexes[ref.Index()].GetIndex()];
                     ref.IndexMutable() = AddColumn(spec.predicate_columns, column);
                 });
-            if (spec.multi_filter) {
-                spec.multi_filter = make_uniq<BoundConjunctionExpression>(
-                    ExpressionType::CONJUNCTION_AND, std::move(spec.multi_filter), std::move(expr));
-            } else {
-                spec.multi_filter = std::move(expr);
-            }
+            AppendConjunct(spec.multi_filter, std::move(expr));
         }
     }
     return spec;
@@ -597,7 +585,7 @@ inline void FoldHopLiteralCasts(ClientContext& context, unique_ptr<Expression>& 
     if (!BoundCastExpression::IsCast(*expression)) return;
     const auto& cast = expression->Cast<BoundFunctionExpression>();
     if (BoundCastExpression::Child(cast).GetExpressionClass() != ExpressionClass::BOUND_CONSTANT ||
-        expression->IsVolatile() || expression->CanThrow() || !expression->IsConsistent() || !expression->IsFoldable())
+        !IsSafePredicate(*expression) || !expression->IsFoldable())
         return;
     Value value;
     if (ExpressionExecutor::TryEvaluateScalar(context, *expression, value)) {
@@ -605,19 +593,7 @@ inline void FoldHopLiteralCasts(ClientContext& context, unique_ptr<Expression>& 
     }
 }
 
-inline bool CanRestrictTraversal(const Expression& expression) {
-    return !expression.IsVolatile() && !expression.CanThrow() && expression.IsConsistent();
-}
-
-inline void AppendConjunct(unique_ptr<Expression>& target, unique_ptr<Expression> term) {
-    if (!target)
-        target = std::move(term);
-    else
-        target =
-            make_uniq<BoundConjunctionExpression>(ExpressionType::CONJUNCTION_AND, std::move(target), std::move(term));
-}
-
-// Called only after CanRestrictTraversal has checked the entire expression.
+// Called only after IsSafePredicate has checked the entire expression.
 // Move single-column stable traversal terms into the same filtering path used
 // for table scans. Each term is owned by the scan, not by DuckDB's filter set.
 // This also gives statistics proofs an unambiguous corresponding evaluator.
@@ -685,7 +661,7 @@ inline VidRanges AddTraversalPredicate(ClientContext& context, ScanSpec& spec, c
         expression, [&](BoundReferenceExpression& ref, unique_ptr<Expression>&) {
             ref.IndexMutable() = AddColumn(spec.predicate_columns, columns[ref.Index()]);
         });
-    spec.traversal_safe = CanRestrictTraversal(*expression);
+    spec.traversal_safe = IsSafePredicate(*expression);
     if (spec.traversal_safe)
         AddTraversalTerm(spec, std::move(expression), anchor, domain);
     else

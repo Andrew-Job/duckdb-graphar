@@ -159,13 +159,11 @@ public:
         if (!keep_statistics || row_groups.empty()) partition_stats = vector<PartitionStatistics>();
     }
 
-    bool CanCheckStatistics(idx_t projection, const LogicalType& logical_type, const ExpressionFilter& filter,
-                            bool prove) const {
+    bool CanCheckStatistics(idx_t projection, const LogicalType& logical_type) const {
         // Parquet min/max alone do not describe NaN or a conversion to another logical type.
         const auto& type = types[projection];
         return !partition_stats.empty() && type == logical_type && !type.IsNested() &&
-               type.InternalType() != PhysicalType::FLOAT && type.InternalType() != PhysicalType::DOUBLE &&
-               (prove || (!filter.expr->IsVolatile() && !filter.expr->CanThrow()));
+               type.InternalType() != PhysicalType::FLOAT && type.InternalType() != PhysicalType::DOUBLE;
     }
 
     FilterPropagateResult CheckRowGroupStatistics(ClientContext& context, idx_t projection,
@@ -179,11 +177,11 @@ public:
     }
 
     // Return a proof only for the surviving ranges, using the same statistics
-    // pass that establishes rejection. The caller decides proof stability.
-    bool PruneRanges(ClientContext& context, idx_t projection, const LogicalType& logical_type,
-                     const ExpressionFilter& filter, RowRanges& ranges, bool prove) const {
-        if (!CanCheckStatistics(projection, logical_type, filter, prove) || !RowGroupsCover(ranges, row_groups))
-            return false;
+    // pass that establishes rejection. The caller establishes statistics eligibility
+    // and decides proof stability.
+    bool PruneRanges(ClientContext& context, idx_t projection, const ExpressionFilter& filter, RowRanges& ranges,
+                     bool prove) const {
+        if (!RowGroupsCover(ranges, row_groups)) return false;
         RowRanges kept(ranges.get_allocator().resource());
         std::optional<int64_t> rejected_end;
         bool all_true = prove;

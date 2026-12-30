@@ -72,16 +72,16 @@ unique_ptr<GlobalTableFunctionState> ReadVertices::InitScan(ClientContext& conte
 
 unique_ptr<LocalTableFunctionState> ReadVertices::InitScanLocal(ExecutionContext& context, TableFunctionInitInput&,
                                                                 GlobalTableFunctionState* global) {
-    return make_uniq<graphar_scan::GraphScanLocal>(context, global->Cast<graphar_scan::VertexTableScanGlobal>());
+    return graphar_scan::InitTableScanLocal(context, global->Cast<graphar_scan::VertexTableScanGlobal>());
 }
 
 void ReadVertices::ExecuteScan(ClientContext& context, TableFunctionInput& input, DataChunk& output) {
-    input.local_state->Cast<graphar_scan::GraphScanLocal>().Execute(
+    input.local_state->Cast<graphar_scan::GraphScanLocal>().Execute<true>(
         context, input.global_state->Cast<graphar_scan::VertexTableScanGlobal>(), input, output);
 }
 
 OperatorPartitionData ReadVertices::GetScanPartitionData(ClientContext&, TableFunctionGetPartitionInput& input) {
-    return OperatorPartitionData(input.local_state->Cast<graphar_scan::GraphScanLocal>().TaskId());
+    return OperatorPartitionData(input.local_state->Cast<graphar_scan::GraphScanLocal>().BatchIndex());
 }
 
 static void InitFunction(TableFunction& read_vertices) {

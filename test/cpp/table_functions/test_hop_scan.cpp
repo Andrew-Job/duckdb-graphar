@@ -17,8 +17,6 @@
 #include <graphar/filesystem.h>
 #include <graphar/writer_util.h>
 
-#include <boost/json/parse.hpp>
-
 #include <algorithm>
 #include <array>
 #include <atomic>
@@ -26,11 +24,8 @@
 #include <catch2/catch_template_test_macros.hpp>
 #include <catch2/catch_test_macros.hpp>
 #include <filesystem>
-#include <fstream>
 #include <future>
-#include <iostream>
 #include <map>
-#include <sstream>
 #include <tuple>
 #include <type_traits>
 
@@ -1580,10 +1575,8 @@ TEST_CASE_METHOD(BasicGrapharFixture<FileTypeParquet>, "Runtime JOIN constraints
                     const auto expected = workload("ref_vertices", "ref_edges", basis_paths[i], source);
                     std::filesystem::remove(result_path);
                     query("COPY (" + actual + ") TO '" + result_path + "' (FORMAT PARQUET)");
-                    // Separate edge (0) and vertex (1) scan metrics. Candidate
-                    // rows are not decoded rows or a measure of physical I/O.
-                    std::array<idx_t, 2> candidates{}, scans{}, groups{}, bytes{}, byte_reports{};
-                    std::string edge_layouts;
+                    // Candidate rows are not decoded rows or a measure of physical I/O.
+                    idx_t candidates = 0, scans = 0;
                     QueryProfiler::Get(*conn.context)
                         .GetFinalizedProfileUnderLock(
                             [&](optional_ptr<const GatheredMetrics>, optional_ptr<const ProfilingNode> root) {
@@ -1593,43 +1586,20 @@ TEST_CASE_METHOD(BasicGrapharFixture<FileTypeParquet>, "Runtime JOIN constraints
                                     const auto& extra = metrics.GetExtraInfo();
                                     const auto layout = extra.find("GraphAr layout");
                                     if (metrics.operator_type == PhysicalOperatorType::TABLE_SCAN &&
-                                        layout != extra.end()) {
-                                        const auto kind = layout->second == "vertex" ? 1 : 0;
-                                        candidates[kind] += metrics.rows_scanned;
-                                        groups[kind] += metrics.row_groups_scanned;
-                                        bytes[kind] += metrics.bytes_scanned;
-                                        byte_reports[kind] += metrics.bytes_scanned_reported;
-                                        ++scans[kind];
-                                        if (kind == 0) {
-                                            if (!edge_layouts.empty()) edge_layouts += ", ";
-                                            edge_layouts += layout->second;
-                                        }
+                                        layout != extra.end() && layout->second != "vertex") {
+                                        candidates += metrics.rows_scanned;
+                                        ++scans;
                                     }
                                     for (const auto& child : node.children) self(self, *child);
                                 };
                                 visit(visit, *root);
                             });
-                    // INFO is failure context, not a report of successful executions.
-                    // Emit one compact diagnostic per workload without extra scan work.
-                    std::ostringstream report;
-                    report << "GraphAr JOIN threads=" << threads << ", reader=" << mode
-                           << ", direction=" << (source ? "SRC" : "DST") << ", basis="
-                           << (i == 0   ? "dispersed"
-                               : i == 1 ? "dense"
-                                        : "clustered")
-                           << ", edge candidates=" << candidates[0] << "/" << edges.size()
-                           << ", vertex candidates=" << candidates[1] << ", edge layouts=" << edge_layouts
-                           << ", row groups (edge/vertex)=" << groups[0] << "/" << groups[1]
-                           << ", reported bytes=" << bytes[0] << "/" << bytes[1]
-                           << ", byte-reporting scans=" << byte_reports[0] << "/" << byte_reports[1];
-                    const auto diagnostics = report.str();
-                    INFO(diagnostics);
-                    std::cout << diagnostics << '\n';
-                    REQUIRE(scans[0] > 0);
-                    REQUIRE(candidates[0] > 0);
+                    CAPTURE(threads, mode, source, candidates, scans);
+                    REQUIRE(scans > 0);
+                    REQUIRE(candidates > 0);
                     // Sparse workloads must reduce edge candidates without
                     // prescribing a JOIN order or filter type.
-                    if (i != 1) REQUIRE(candidates[0] < edges.size());
+                    if (i != 1) REQUIRE(candidates < edges.size());
                     auto result = query("WITH got AS (SELECT * FROM read_parquet('" + result_path + "')), wanted AS (" +
                                         expected +
                                         ") SELECT count(*) FROM ((SELECT * FROM got EXCEPT ALL SELECT * FROM wanted) "
@@ -2313,8 +2283,6 @@ TEST_CASE_METHOD(BasicGrapharFixture<FileTypeParquet>, "Concurrent graph scans p
                        const char* mode, int threads) {
         con.Query("SET threads=" + std::to_string(threads))->ThrowIfError();
         con.Query(std::string("SET graphar_internal_reader_type='") + mode + "'")->ThrowIfError();
-        const auto spool = std::filesystem::path(path).parent_path() / "analytics";
-        con.Query("SET graphar_pua_sink_jsonl_file_path='" + spool.generic_string() + "'")->ThrowIfError();
         con.ForceParallelism();
         con.Query("ATTACH '" + path + "' AS shared_graph (TYPE duckdb_graphar)")->ThrowIfError();
         con.Query("CREATE TEMP TABLE reference_edges AS SELECT 0::BIGINT AS src," + std::to_string(neighbor) +
@@ -2351,34 +2319,6 @@ TEST_CASE_METHOD(BasicGrapharFixture<FileTypeParquet>, "Concurrent graph scans p
                        "(SELECT count(*) FROM reference_edges WHERE dst=vid) FROM range(" +
                            std::to_string(vertex_count) + ") v(vid)")};
     };
-    auto telemetry_events = [](const std::string& path, const char* directory = "analytics",
-                               bool expect_attach = true) {
-        const auto spool =
-            std::filesystem::path(path).parent_path() / directory / "grapher-analytics" / "pua_jsonl_file";
-        REQUIRE(std::filesystem::is_directory(spool));
-        size_t events = 0;
-        size_t files = 0;
-        bool attached = false;
-        for (const auto& entry : std::filesystem::directory_iterator(spool)) {
-            if (!entry.is_regular_file() || entry.path().extension() != ".jsonl") continue;
-            ++files;
-            std::ifstream stream(entry.path());
-            REQUIRE(stream.good());
-            for (std::string line; std::getline(stream, line);) {
-                if (line.empty()) continue;
-                const auto event = boost::json::parse(line).as_object();
-                const auto& payload = event.at("payload").as_object();
-                if (const auto* graph = payload.if_contains("path")) {
-                    REQUIRE(std::string(graph->as_string()) == path);
-                    attached = true;
-                }
-                ++events;
-            }
-        }
-        REQUIRE(attached == expect_attach);
-        REQUIRE(files == 1);
-        return events;
-    };
     (void)ExtensionHelper::LoadExtension(db, "duckdb_graphar");
     prepare(conn, first_path, 1, first_degree, "auto", 4);
     const std::array<int64_t, 4> expected{};
@@ -2391,9 +2331,6 @@ TEST_CASE_METHOD(BasicGrapharFixture<FileTypeParquet>, "Concurrent graph scans p
         // snapshot while its count metadata may still be cold.
         Connection observer(db);
         observer.Query("SET graphar_internal_reader_type='arrow'")->ThrowIfError();
-        const auto observer_spool = std::filesystem::path(first_path).parent_path() / "observer_analytics";
-        observer.Query("SET graphar_pua_sink_jsonl_file_path='" + observer_spool.generic_string() + "'")
-            ->ThrowIfError();
         std::barrier gate(3);
         auto first = std::async(std::launch::async, [&] {
             gate.arrive_and_wait();
@@ -2414,35 +2351,11 @@ TEST_CASE_METHOD(BasicGrapharFixture<FileTypeParquet>, "Concurrent graph scans p
         const auto observer_result = shared.get();
         REQUIRE(observer_result.first == first_degree + 2);
         REQUIRE(observer_result.second == (first_degree + 2) * (first_degree + 3) / 2);
-        const auto observer_events = telemetry_events(first_path, "observer_analytics", false);
-        REQUIRE(observer_events > 0);
-        {
-            Connection same_config(db);
-            same_config.Query("SET graphar_pua_sink_jsonl_file_path='" + observer_spool.generic_string() + "'")
-                ->ThrowIfError();
-            same_config.Query("SELECT sum(weight) FROM shared_graph.main.Person_knows_Person")->ThrowIfError();
-        }
-        REQUIRE(telemetry_events(first_path, "observer_analytics", false) > observer_events);
         auto size = conn.Query(
             "SELECT estimated_size FROM duckdb_tables() WHERE database_name='shared_graph' "
             "AND table_name='Person_knows_Person'");
         size->ThrowIfError();
         REQUIRE(size->Collection().GetValue(0, 0).GetValue<int64_t>() == first_degree + 2);
-        REQUIRE(telemetry_events(second_path) > 0);
     }
-    const auto before_reuse = telemetry_events(first_path);
-    {
-        Connection same_config(db);
-        const auto spool = std::filesystem::path(first_path).parent_path() / "analytics";
-        same_config.Query("SET graphar_pua_sink_jsonl_file_path='" + spool.generic_string() + "'")->ThrowIfError();
-        auto result = same_config.Query("SELECT sum(weight) FROM shared_graph.main.Person_knows_Person");
-        result->ThrowIfError();
-        REQUIRE(result->Collection().GetValue(0, 0).GetValue<int64_t>() == (first_degree + 2) * (first_degree + 3) / 2);
-    }
-    const auto first_events = telemetry_events(first_path);
-    REQUIRE(first_events > before_reuse);
-    const auto second_events = telemetry_events(second_path);
     REQUIRE(verify(conn, first_path) == expected);
-    REQUIRE(telemetry_events(first_path) > first_events);
-    REQUIRE(telemetry_events(second_path) == second_events);
 }

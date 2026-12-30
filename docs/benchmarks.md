@@ -31,7 +31,7 @@ The following query scenarios can be used to benchmark the extension:
   SELECT _graphArSrcIndex as 'src', _graphArDstIndex as 'dst' FROM two_hop(edgePath='data/snap-musae-github/graphar/Person_knows_Person.edge.yaml', vid=42);
   ```
 
-* **Max degree** – Find the vertex with the highest degree (i.e., most connections).
+* **Max out-degree** – Return the largest out-degree over all vertices.
 
   ```sql
   SELECT max(out_degree) FROM degree('data/snap-musae-github/graphar/Git.graph.yaml', src='Person', type='knows', dst='Person');
@@ -50,7 +50,6 @@ Select roots and target vertices deterministically for the chosen dataset snapsh
 
 ## Edge scan measurement methodology
 
-The shared scanner also supports ordinary SQL queries on attached edge tables.
 In addition to the single-root examples, compare batched constant VID filters
 and SQL-derived VID sets in joins, for both source and destination endpoints.
 Include a full scan and a selective scan, with identical projected properties
@@ -61,5 +60,4 @@ Use the [function reference](functions.md#read_edges) for query examples.
 Record the presence and values of [optional edge totals](functions.md#optional-edge-cardinality-metadata)
 and keep them consistent between runs; differing metadata can change JOIN plans.
 Measure cold and warm runs separately and distinguish rows returned, bytes
-read, and elapsed time. DuckDB's outer query metrics may not capture all
-work performed by GraphAr/Arrow or the explicit CSV compatibility connection.
+read, and elapsed time.

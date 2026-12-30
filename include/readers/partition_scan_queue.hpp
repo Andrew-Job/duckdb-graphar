@@ -27,7 +27,8 @@ struct SynchronousPartitionWait {
 // Reserve in physical order, load outside the lock, and publish in reservation order.
 // Each pending partition holds a resumable producer and at most one prepared physical file.
 // The only execution threads are the workers calling Next().
-template <class Task, class Partition = PhysicalPartition, class Waiter = SynchronousPartitionWait>
+template <class Task, class Partition = PhysicalPartition, class Waiter = SynchronousPartitionWait,
+          uint64_t MinBatchRows = 0>
 class PartitionScanQueue {
 public:
     PartitionScanQueue(int64_t partitions, int64_t chunk_size, uint64_t workers, bool split_file,
@@ -40,12 +41,12 @@ public:
           memory(memory) {}
 
     template <class Count, class Prepare, class Check>
-    PartitionAcquireResult Next(Count count, Prepare prepare, Task& task, uint64_t& task_id, Check check,
-                                typename Waiter::Request request = {}) {
+    PartitionAcquireResult Next(Count count, Prepare prepare, Task& task, uint64_t& index, Check check,
+                                typename Waiter::Request request = {}, bool subdivide = true) {
         return Next<true>([](int64_t chunk) { return chunk; },
                           [&](int64_t chunk) { return Partition(chunk, chunk_size, count(chunk), memory); },
-                          [](Partition& part) { return part.Files().NextFile(); }, prepare, task, task_id, check,
-                          request);
+                          [](Partition& part) { return part.Files().NextFile(); }, prepare, task, index, check, request,
+                          subdivide);
     }
 
     // Reserve only advances an in-memory cursor. Read and Advance may perform I/O outside the lock.
@@ -53,7 +54,8 @@ public:
     // Every caller supplies a check that throws on cancellation. It must not re-enter this queue.
     template <bool InlineAdvance = false, class Reserve, class Read, class Advance, class Prepare, class Check>
     PartitionAcquireResult Next(Reserve reserve, Read read, Advance advance, Prepare prepare, Task& task,
-                                uint64_t& task_id, Check check, typename Waiter::Request request = {}) {
+                                uint64_t& index, Check check, typename Waiter::Request request = {},
+                                bool subdivide = true) {
         std::unique_lock<std::mutex> guard(lock);
         try {
             while (true) {
@@ -67,7 +69,7 @@ public:
                         continue;
                     }
                     task = std::move((*file.tasks)[file.next++]);
-                    task_id = next_task++;
+                    index = ReserveIndex(task, subdivide);
                     if (selective_split) ++active_tasks;
                     if (file.next == file.tasks->size()) files.pop_front();
                     Notify(guard);
@@ -104,7 +106,7 @@ public:
                     // Without an earlier unpublished file, the unsplit task is already next in order.
                     if (parallelism <= 1 && files.empty()) {
                         task = Task(std::move(physical));
-                        task_id = next_task++;
+                        index = ReserveIndex(task, subdivide);
                         if (selective_split) ++active_tasks;
                         Notify(guard);
                         return PartitionAcquireResult::READY;
@@ -180,6 +182,20 @@ public:
     }
 
 private:
+    uint64_t ReserveIndex(const Task& task, bool subdivide) {
+        if constexpr (MinBatchRows != 0) {
+            if (subdivide) {
+                // Bound the number of output batches by the physical span.
+                // Pruning may leave unused IDs, never overlapping intervals.
+                const auto span = static_cast<uint64_t>(task.ranges.back().second - task.ranges.front().first);
+                const auto first = next_index;
+                next_index += 1 + (span - 1) / MinBatchRows;
+                return first;
+            }
+        }
+        return next_index++;
+    }
+
     uint64_t SplitParallelism(const PhysicalPartition& cursor) {
         if (!split_file) return 1;
         if (!selective_split) return workers / std::max<uint64_t>(partitions, cursor.FileCount());
@@ -283,7 +299,7 @@ private:
     std::deque<Pending> pending;
     std::deque<File> files;
     int64_t next_partition = 0;
-    uint64_t next_task = 0;
+    uint64_t next_index = 0;
     uint64_t active_tasks = 0;
     uint64_t largest_file_rows = 0;
     std::exception_ptr failure;

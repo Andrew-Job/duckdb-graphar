@@ -199,7 +199,7 @@ unique_ptr<FunctionData> Degree::Bind(ClientContext& context, TableFunctionBindI
 
 unique_ptr<GlobalTableFunctionState> Degree::InitGlobal(ClientContext& context, TableFunctionInitInput& input) {
     const auto& bind = input.bind_data->Cast<DegreeBindData>();
-    auto spec = graphar_scan::BuildScanSpec(context, input, 1, nullptr, false);
+    auto spec = graphar_scan::BuildScanSpec(context, input, 1);
     auto state = make_uniq<DegreeScanState>(spec.memory);
     state->time_logging = GraphArSettings::is_time_logging(context);
     state->vertex_count = bind.vertex_count;

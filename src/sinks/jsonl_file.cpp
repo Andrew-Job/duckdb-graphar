@@ -27,6 +27,7 @@ public:
     static constexpr const char* kName = "jsonl_file";
 
     bool init(const Tracker& tracker, config::ConfigRef config) noexcept override {
+#ifdef GRAPHAR_PUA_JSONL_ENABLED
         try {
             const auto process_id = std::string(tracker.common_fields().at("process_id").as_string());
             const std::string section = std::string{"pua_sink_"} + kName;
@@ -69,6 +70,9 @@ public:
             backend_.reset();
             return false;
         }
+#else
+        return false;
+#endif
     }
 
     void emit(const Session&, const EventContext&, const std::string& serialized_event) noexcept override {

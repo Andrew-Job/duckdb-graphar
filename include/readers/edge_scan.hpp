@@ -12,6 +12,7 @@
 
 #include <arrow/api.h>
 #include <arrow/compute/api.h>
+#include <arrow/type_traits.h>
 
 #include <duckdb/common/exception.hpp>
 #include <duckdb/common/vector_operations/vector_operations.hpp>
@@ -24,6 +25,7 @@
 #include <duckdb/planner/expression/bound_comparison_expression.hpp>
 #include <duckdb/planner/expression/bound_conjunction_expression.hpp>
 #include <duckdb/planner/table_filter_state.hpp>
+#include <duckdb/storage/storage_info.hpp>
 #include <duckdb/storage/table/column_segment.hpp>
 
 #include <graphar/filesystem.h>
@@ -39,6 +41,9 @@
 
 namespace duckdb {
 namespace graphar_scan {
+
+// An ordering batch ends before the next vector would exceed the row-group target.
+inline constexpr idx_t MIN_ORDERED_BATCH_ROWS = DEFAULT_ROW_GROUP_SIZE - STANDARD_VECTOR_SIZE + 1;
 
 // Projection from one physical file into the shared scan DataChunk.
 struct GroupProjection {
@@ -70,7 +75,8 @@ public:
                     const vector<std::string>& names, ScanSpec& spec, bool need_frontier, bool topology_only = false,
                     bool hop = false, bool prune_output = true,
                     std::shared_ptr<const ChunkFrontier> exclusions = nullptr,
-                    std::optional<int64_t> known_anchor = std::nullopt)
+                    std::optional<int64_t> known_anchor = std::nullopt,
+                    shared_ptr<const NativeParquetFunctions> resolved_parquet = nullptr)
         : memory(spec.memory),
           edge_info(info),
           prefix(graph_prefix),
@@ -80,6 +86,7 @@ public:
                                 ? info->GetSrcChunkSize()
                                 : info->GetDstChunkSize()),
           excluded(std::move(exclusions)),
+          parquet_function(std::move(resolved_parquet)),
           output_pruning(prune_output),
           constant_anchor(known_anchor) {
         InitializeProjection(types, spec, need_frontier, hop);
@@ -201,8 +208,11 @@ public:
             auto prune = [&](const auto& indices) {
                 for (auto j : indices) {
                     const auto& native = native_filters[j];
-                    if (file->PruneRanges(context, native.group_projection, scan_types[native.column], *native.filter,
-                                          task.ranges, native.stable)) {
+                    if (!file->CanCheckStatistics(native.group_projection, scan_types[native.column]) ||
+                        (!native.stable && !IsSafeForRejection(*native.filter->expr)))
+                        continue;
+                    if (file->PruneRanges(context, native.group_projection, *native.filter, task.ranges,
+                                          native.stable)) {
                         if (task.proven_filters.empty()) task.proven_filters.resize(native_filters.size(), 0);
                         task.proven_filters[j] = 1;
                         may_reduce_projection |= !required_columns[native.column];
@@ -337,8 +347,10 @@ private:
                     (late ? group.output_filter_indices : group.filter_indices).push_back(i);
                     (late ? group.output_predicate_group : group.predicate_group) = true;
                     // A root phase must still discover all eligible neighbors.
+                    // Expression safety is fixed even as dynamic filter values change.
                     if (output_pruning && group.use_duck && group.file_type == graphar::FileType::PARQUET &&
-                        ExpressionFilter::GetOptionalDynamicFilterData(*filter.filter)) {
+                        ExpressionFilter::GetOptionalDynamicFilterData(*filter.filter) &&
+                        IsSafeForRejection(*filter.filter->expr)) {
                         dynamic_filters.emplace_back(j, i);
                     }
                     break;
@@ -381,12 +393,7 @@ private:
             destination = &group.traversal_predicate;
             staged_predicates = true;
         }
-        if (*destination) {
-            *destination = make_uniq<BoundConjunctionExpression>(ExpressionType::CONJUNCTION_AND,
-                                                                 std::move(*destination), std::move(term));
-        } else {
-            *destination = std::move(term);
-        }
+        AppendConjunct(*destination, std::move(term));
     }
 
     void InitializeProjection(const vector<LogicalType>& types, ScanSpec& spec, bool need_frontier, bool hop) {
@@ -568,14 +575,11 @@ public:
         if (arrow_table) {
             auto window = arrow_table->Slice(position, count);
             if (selection) {
-                arrow::Int64Builder builder;
-                for (idx_t i = 0; i < selected; ++i) {
-                    auto status = builder.Append(selection->get_index(i));
-                    if (!status.ok()) throw IOException(status.ToString());
-                }
-                auto indices = builder.Finish();
-                if (!indices.ok()) throw IOException(indices.status().ToString());
-                auto taken = arrow::compute::Take(arrow::Datum(window), arrow::Datum(indices.ValueUnsafe()));
+                // Take consumes the window-relative selection synchronously.
+                // The caller owns its noncontiguous selection for the duration of this read.
+                auto indices = arrow::ArrayData::Make(arrow::CTypeTraits<sel_t>::type_singleton(), selected,
+                                                      {nullptr, arrow::Buffer::Wrap(selection->data(), selected)}, 0);
+                auto taken = arrow::compute::Take(arrow::Datum(window), arrow::Datum(std::move(indices)));
                 if (!taken.ok()) throw IOException(taken.status().ToString());
                 window = taken.ValueUnsafe().table();
             }
@@ -745,7 +749,8 @@ private:
 
 class GraphScanLocal final : public LocalTableFunctionState {
 public:
-    GraphScanLocal(ExecutionContext& execution, GraphScanLayout& global, std::optional<uint64_t> domain = std::nullopt)
+    GraphScanLocal(ExecutionContext& execution, GraphScanLayout& global, std::optional<uint64_t> domain = std::nullopt,
+                   bool subdivide_output = false)
         : execution(execution),
           layout(global),
           memory(global.memory),
@@ -754,22 +759,42 @@ public:
           connections(global.groups.size()),
           cursors(global.groups.size()),
           task(memory.get()),
+          subdivide_output(subdivide_output),
           neighbors(global.vertex_chunk_size, memory.get(), domain) {}
 
-    template <class Global>
+    bool SubdivideOutput() const { return subdivide_output; }
+
+    template <bool ordered_batches = false, class Global>
     void Execute(ClientContext& context, Global& global, TableFunctionInput& input, DataChunk& output) {
         while (true) {
             if (!has_task) {
                 context.InterruptCheck();
-                const auto result = global.Acquire(context, task, input, task_id);
+                const auto result = global.Acquire(context, task, input, batch_index);
                 if (result != PartitionAcquireResult::READY) {
                     if (result == PartitionAcquireResult::BLOCKED) input.async_result = AsyncResultType::BLOCKED;
                     output.SetChildCardinality(0);
                     return;
                 }
                 StartTask(context, layout);
+                if constexpr (ordered_batches) {
+                    if (subdivide_output) batch_rows = 0;
+                }
             }
-            if (ReadTask<false>(context, layout, output)) return;
+            if (ReadTask<false>(context, layout, output)) {
+                if constexpr (ordered_batches) {
+                    // Finish each ordering batch at a vector boundary. Advance
+                    // only for nonempty output, within the interval reserved
+                    // by the queue before any pruning or filtering.
+                    if (subdivide_output) {
+                        if (batch_rows + output.size() > DEFAULT_ROW_GROUP_SIZE) {
+                            ++batch_index;
+                            batch_rows = 0;
+                        }
+                        batch_rows += output.size();
+                    }
+                }
+                return;
+            }
             ResetTask(context);
             global.CompleteTask();
         }
@@ -882,8 +907,8 @@ private:
             std::any_of(global.dynamic_filters.begin(), global.dynamic_filters.end(), [&](const auto& entry) {
                 const auto& [i, j] = entry;
                 const auto& native = global.native_filters[j];
-                return task.parquet_files[i]->CanCheckStatistics(
-                    native.group_projection, global.scan_types[native.column], *native.filter, false);
+                return task.parquet_files[i]->CanCheckStatistics(native.group_projection,
+                                                                 global.scan_types[native.column]);
             });
         position = task.ranges.front().first;
         dynamic_check_end = position;
@@ -903,9 +928,7 @@ private:
                 for (const auto& [i, j] : global.dynamic_filters) {
                     const auto& native = global.native_filters[j];
                     const auto& file = task.parquet_files[i];
-                    if (!file->CanCheckStatistics(native.group_projection, global.scan_types[native.column],
-                                                  *native.filter, false))
-                        continue;
+                    if (!file->CanCheckStatistics(native.group_projection, global.scan_types[native.column])) continue;
                     const auto& row_groups = file->row_groups;
                     const auto group =
                         std::upper_bound(row_groups.begin(), row_groups.end(), position,
@@ -1283,7 +1306,7 @@ public:
                 [&](RowRange range) { return offsets && offsets->NeedsLookahead(range.second); });
     }
 
-    idx_t TaskId() const { return task_id; }
+    idx_t BatchIndex() const { return batch_index; }
 
     static void GetMetrics(TableFunctionGetMetricsInput& input) {
         if (!input.local_state) return;
@@ -1348,7 +1371,9 @@ private:
     std::string fs_prefix;
     std::vector<std::unique_ptr<GroupCursor>> cursors;
     ScanTask task;
-    idx_t task_id = 0;
+    idx_t batch_index = 0;
+    idx_t batch_rows = 0;
+    const bool subdivide_output;
     bool initialized = false;
     bool has_task = false;
     bool root_task = false;

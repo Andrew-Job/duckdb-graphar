@@ -6,10 +6,22 @@
 #include "readers/scan_spec.hpp"
 #include "utils/type_info.hpp"
 
+#include <duckdb/parallel/pipeline.hpp>
+
 #include <optional>
 #include <tuple>
 
 namespace duckdb::graphar_scan {
+
+// A batch COPY accumulates source batches before repartitioning them.
+// Batch INSERT/CTAS instead flush physical collections; subdividing their
+// input creates extra merges or small storage row groups. Retain the
+// original physical task boundaries for every other sink.
+inline unique_ptr<LocalTableFunctionState> InitTableScanLocal(ExecutionContext& execution, GraphScanLayout& layout) {
+    const auto sink = execution.pipeline ? execution.pipeline->GetSink() : optional_ptr<PhysicalOperator>();
+    return make_uniq<GraphScanLocal>(execution, layout, std::nullopt,
+                                     sink && sink->type == PhysicalOperatorType::BATCH_COPY_TO_FILE);
+}
 
 inline bool IsSourceLayout(graphar::AdjListType layout) {
     return layout == graphar::AdjListType::ordered_by_source || layout == graphar::AdjListType::unordered_by_source;
@@ -183,25 +195,27 @@ public:
 
     idx_t MaxThreads() const override { return max_threads; }
 
-    PartitionAcquireResult Acquire(ClientContext& context, ScanTask& task, TableFunctionInput& input, idx_t& task_id) {
+    PartitionAcquireResult Acquire(ClientContext& context, ScanTask& task, TableFunctionInput& input,
+                                   idx_t& batch_index) {
         if (!queue) return PartitionAcquireResult::EXHAUSTED;
         auto prepare = [&](ChunkTask physical, uint64_t workers) {
             return PrepareTask(context, std::move(physical), workers);
         };
+        auto& local = input.local_state->Cast<GraphScanLocal>();
         PartitionAcquireResult acquired;
         if (selection) {
-            auto& local = input.local_state->Cast<GraphScanLocal>();
-            acquired = queue->Next([&](int64_t) { return selection->Reserve(); },
-                                   [&](auto selected) { return ReadPartition(context, local, selected); },
-                                   [&](TablePartition& part) { return NextFile(context, local, part); }, prepare, task,
-                                   task_id, [&] { context.BlockingInterruptCheck(); }, &input);
+            acquired =
+                queue->Next([&](int64_t) { return selection->Reserve(); },
+                            [&](auto selected) { return ReadPartition(context, local, selected); },
+                            [&](TablePartition& part) { return NextFile(context, local, part); }, prepare, task,
+                            batch_index, [&] { context.BlockingInterruptCheck(); }, &input, local.SubdivideOutput());
         } else {
             acquired = queue->Next(
                 [&](int64_t chunk) {
                     context.InterruptCheck();
                     return count_reader.EdgeCount(adjacency, chunk);
                 },
-                prepare, task, task_id, [&] { context.BlockingInterruptCheck(); }, &input);
+                prepare, task, batch_index, [&] { context.BlockingInterruptCheck(); }, &input, local.SubdivideOutput());
         }
         return acquired;
     }
@@ -296,7 +310,7 @@ private:
     bool singleton_metadata = false;
     std::optional<VidPartitions> selection;
     std::vector<const Expression*> membership_expressions;
-    std::optional<PartitionScanQueue<ScanTask, TablePartition, NativePartitionWait>> queue;
+    std::optional<PartitionScanQueue<ScanTask, TablePartition, NativePartitionWait, MIN_ORDERED_BATCH_ROWS>> queue;
     idx_t max_threads = 1;
 };
 
@@ -325,23 +339,24 @@ public:
 
     idx_t MaxThreads() const override { return max_threads; }
 
-    PartitionAcquireResult Acquire(ClientContext& context, ScanTask& task, TableFunctionInput& input, idx_t& task_id) {
+    PartitionAcquireResult Acquire(ClientContext& context, ScanTask& task, TableFunctionInput& input,
+                                   idx_t& batch_index) {
         if (!queue) return PartitionAcquireResult::EXHAUSTED;
         auto prepare = [&](ChunkTask physical, uint64_t workers) {
             return PrepareTask(context, std::move(physical), workers);
         };
+        auto& local = input.local_state->Cast<GraphScanLocal>();
         PartitionAcquireResult acquired;
         if (selection) {
-            auto& local = input.local_state->Cast<GraphScanLocal>();
             acquired =
                 queue->Next([&](int64_t) { return selection->Reserve(); },
                             [&](auto selected) { return TablePartition(selected, vertex_chunk_size, memory.get()); },
                             [&](TablePartition& part) { return NextFile(context, local, part); }, prepare, task,
-                            task_id, [&] { context.BlockingInterruptCheck(); }, &input);
+                            batch_index, [&] { context.BlockingInterruptCheck(); }, &input, local.SubdivideOutput());
         } else {
             acquired = queue->Next(
                 [&](int64_t chunk) { return std::min(vertex_count - chunk * vertex_chunk_size, vertex_chunk_size); },
-                prepare, task, task_id, [&] { context.BlockingInterruptCheck(); }, &input);
+                prepare, task, batch_index, [&] { context.BlockingInterruptCheck(); }, &input, local.SubdivideOutput());
         }
         return acquired;
     }
@@ -374,7 +389,7 @@ private:
     int64_t vertex_count = 0;
     std::optional<VidPartitions> selection;
     std::vector<const Expression*> membership_expressions;
-    std::optional<PartitionScanQueue<ScanTask, TablePartition, NativePartitionWait>> queue;
+    std::optional<PartitionScanQueue<ScanTask, TablePartition, NativePartitionWait, MIN_ORDERED_BATCH_ROWS>> queue;
     idx_t max_threads = 1;
 };
 

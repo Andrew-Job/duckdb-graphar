@@ -36,7 +36,7 @@ public:
           workers(context.db->NumberOfThreads()) {
         const column_t anchor = adjacency == graphar::AdjListType::ordered_by_source ? 0 : 1;
         // Unlike an edge table scan, traversal has a fixed physical anchor.
-        auto spec = BuildScanSpec(context, input, 2, memory, true, anchor);
+        auto spec = BuildScanSpec(context, input, 2, memory, anchor);
         bool empty = false;
         root_domain = AddTraversalPredicate(context, spec, anchor, predicate_columns, filter, empty);
         const bool safe = spec.traversal_safe;
@@ -163,7 +163,8 @@ public:
         // the output restriction in its physical selection.
         spec.ConsumeVidFilters(anchor, safe);
         layout = std::make_unique<GraphScanLayout>(context, info, graph_prefix, adjacency, types, names, spec, false,
-                                                   topology_only, true, safe, excluded, known_second);
+                                                   topology_only, true, safe, excluded, known_second,
+                                                   root_layout ? root_layout->parquet_function : nullptr);
         max_threads = workers;
         metadata_only = layout->groups.empty();
         if (single_phase) {

@@ -46,6 +46,7 @@ private:
 
 }  // namespace
 
+#ifdef GRAPHAR_PUA_JSONL_ENABLED
 TEST_CASE ("product usage analytics JSONL protocol") {
     const auto directory =
         boost::filesystem::temp_directory_path() / boost::filesystem::unique_path("duckdb-graphar-pua-%%%%-%%%%-%%%%");
@@ -109,6 +110,7 @@ TEST_CASE ("product usage analytics JSONL protocol") {
     boost::system::error_code ec;
     boost::filesystem::remove_all(directory, ec);
 }
+#endif
 
 TEST_CASE ("product usage analytics system info enrichment") {
     boost::json::object payload;
